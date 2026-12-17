@@ -1,4 +1,4 @@
-"""Bounded asynchronous WebSocket manager and fleet snapshot broadcaster."""
+"""Authenticated, role-aware WebSocket manager with bounded queues and incident detection."""
 
 from __future__ import annotations
 
@@ -7,9 +7,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 from typing import Any
+import uuid
 
 from fastapi import WebSocket
 
+from backend.auth.permissions import get_authorized_machine_ids
+from backend.database.models import UserRole
+from backend.database.repositories import AssignmentRepository
 from backend.dependencies import build_fleet_summary, build_machine_response
 from simulation.machine_manager import MachineManager, MachineNotFoundError
 
@@ -19,7 +23,11 @@ logger = logging.getLogger(__name__)
 @dataclass
 class _ClientConnection:
     websocket: WebSocket
-    machine_id: str | None  # None means fleet-wide (/ws/machines)
+    user_id: str
+    username: str
+    role: str
+    raw_token: str | None = None
+    machine_id: str | None = None  # None means fleet-wide (/ws/machines)
     queue: asyncio.Queue[dict[str, Any]] = field(
         default_factory=lambda: asyncio.Queue(maxsize=32)
     )
@@ -27,14 +35,23 @@ class _ClientConnection:
 
 
 class WebSocketManager:
-    """Manages fleet and per-machine WebSocket clients with bounded backpressure."""
+    """Manages authenticated, role-scoped fleet/per-machine WebSocket clients."""
 
     def __init__(
         self,
         machine_manager: MachineManager,
+        *,
+        assignments_repo: AssignmentRepository | None = None,
+        notification_service: Any = None,
+        event_service_getter: Any = None,
+        auth_service_getter: Any = None,
         broadcast_interval_seconds: float = 0.15,
     ) -> None:
         self._machine_manager = machine_manager
+        self._assignments_repo = assignments_repo
+        self._notification_service = notification_service
+        self._get_event_service = event_service_getter
+        self._get_auth_service = auth_service_getter
         self._broadcast_interval_seconds = float(broadcast_interval_seconds)
         self._clients: dict[int, _ClientConnection] = {}
         self._broadcaster_task: asyncio.Task[None] | None = None
@@ -71,18 +88,45 @@ class WebSocketManager:
                 await client.websocket.close(code=1001, reason="Server shutting down")
             except Exception:
                 pass
-        sender_tasks = [
-            c.sender_task for c in clients if c.sender_task is not None
-        ]
+        sender_tasks = [c.sender_task for c in clients if c.sender_task is not None]
         if sender_tasks:
             await asyncio.gather(*sender_tasks, return_exceptions=True)
 
+    def _client_can_access_machine(self, client: _ClientConnection, machine_id: str | None) -> bool:
+        if machine_id is None:
+            return True
+        if client.role in (UserRole.MANAGER.value, UserRole.TECHNICIAN.value):
+            return True
+        if self._assignments_repo is None:
+            return False
+        allowed = self._assignments_repo.list_machine_ids_for_worker(client.user_id)
+        return machine_id in set(allowed)
+
+    def _authorized_machine_ids_for_client(self, client: _ClientConnection) -> set[str] | None:
+        if client.role in (UserRole.MANAGER.value, UserRole.TECHNICIAN.value):
+            return None
+        if self._assignments_repo is None:
+            return set()
+        return get_authorized_machine_ids({"user_id": client.user_id, "role": client.role}, self._assignments_repo)
+
     async def connect(
-        self, websocket: WebSocket, machine_id: str | None = None
+        self,
+        websocket: WebSocket,
+        *,
+        user: dict[str, Any],
+        raw_token: str | None = None,
+        machine_id: str | None = None,
     ) -> _ClientConnection:
-        """Accept a WebSocket connection, start its bounded sender, and send initial snapshot."""
+        """Accept an authenticated WebSocket connection and send role-scoped initial snapshot."""
         await websocket.accept()
-        client = _ClientConnection(websocket=websocket, machine_id=machine_id)
+        client = _ClientConnection(
+            websocket=websocket,
+            user_id=str(user["user_id"]),
+            username=str(user["username"]),
+            role=str(user["role"]),
+            raw_token=raw_token,
+            machine_id=machine_id,
+        )
         self._clients[id(client)] = client
         client.sender_task = asyncio.create_task(
             self._client_sender_loop(client),
@@ -102,23 +146,45 @@ class WebSocketManager:
 
     async def _send_initial_snapshot(self, client: _ClientConnection) -> None:
         ts = datetime.now(timezone.utc).isoformat()
+        unread_count = 0
+        unack_notifs: list[dict[str, Any]] = []
+        if self._notification_service is not None:
+            u_stub = {"user_id": client.user_id, "role": client.role}
+            unread_count = self._notification_service.unread_count(u_stub)
+            unack_notifs = self._notification_service.list_for_user(
+                u_stub, unacknowledged_only=True, limit=50
+            )
+
         if client.machine_id is None:
+            allowed_ids = self._authorized_machine_ids_for_client(client)
+            mids = self._machine_manager.list_machine_ids()
+            if allowed_ids is not None:
+                mids = [mid for mid in mids if mid in allowed_ids]
             machines = [
                 build_machine_response(self._machine_manager, mid).model_dump(by_alias=True)
-                for mid in self._machine_manager.list_machine_ids()
+                for mid in mids
             ]
-            summary = build_fleet_summary(self._machine_manager).model_dump()
+            summary = build_fleet_summary(
+                self._machine_manager, allowed_machine_ids=allowed_ids
+            ).model_dump()
             payload = {
+                "event_id": str(uuid.uuid4()),
                 "event": "initial_snapshot",
                 "timestamp": ts,
                 "machine_id": None,
-                "data": {"machines": machines, "summary": summary},
+                "data": {
+                    "machines": machines,
+                    "summary": summary,
+                    "unread_notifications": unread_count,
+                    "unacknowledged_notifications": unack_notifs,
+                },
             }
         else:
             machine_data = build_machine_response(
                 self._machine_manager, client.machine_id
             ).model_dump(by_alias=True)
             payload = {
+                "event_id": str(uuid.uuid4()),
                 "event": "initial_snapshot",
                 "timestamp": ts,
                 "machine_id": client.machine_id,
@@ -148,12 +214,49 @@ class WebSocketManager:
         except asyncio.CancelledError:
             raise
         except Exception:
-            # Disconnect failing/slow client without affecting other clients or simulation.
             self._clients.pop(id(client), None)
             try:
                 await client.websocket.close(code=1011)
             except Exception:
                 pass
+
+    async def broadcast_authorized_event(
+        self,
+        envelope: dict[str, Any],
+        *,
+        extra_recipient_user_ids: set[str] | None = None,
+    ) -> None:
+        """Send an authoritative event envelope only to authorized subscribers."""
+        if not self._clients:
+            return
+        mid = envelope.get("machine_id")
+        for client in list(self._clients.values()):
+            if client.machine_id is not None and client.machine_id != mid:
+                continue
+            if mid is not None:
+                allowed = self._client_can_access_machine(client, str(mid))
+                if not allowed and not (
+                    extra_recipient_user_ids and client.user_id in extra_recipient_user_ids
+                ):
+                    continue
+            self._enqueue_for_client(client, envelope)
+
+    async def push_notification(self, notification: dict[str, Any]) -> None:
+        """Push a persistent notification exclusively to its recipient user."""
+        if not self._clients:
+            return
+        recipient_id = notification.get("recipient_user_id")
+        message = {
+            "event_id": str(uuid.uuid4()),
+            "event": "notification_created",
+            "timestamp": notification.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            "machine_id": notification.get("machine_id"),
+            "severity": notification.get("severity"),
+            "data": notification,
+        }
+        for client in list(self._clients.values()):
+            if client.user_id == recipient_id and client.machine_id is None:
+                self._enqueue_for_client(client, message)
 
     async def emit_event(
         self,
@@ -161,35 +264,57 @@ class WebSocketManager:
         machine_id: str | None,
         data: dict[str, Any],
     ) -> None:
-        """Broadcast a structured event envelope to matching fleet/machine subscribers."""
-        if not self._clients:
-            return
-        message = {
+        """Backward-compatible wrapper enforcing role-scoped delivery."""
+        envelope = {
+            "event_id": str(uuid.uuid4()),
             "event": event,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "machine_id": machine_id,
             "data": data,
         }
+        await self.broadcast_authorized_event(envelope)
+
+    async def _validate_active_sessions(self) -> None:
+        auth_svc = self._get_auth_service() if self._get_auth_service else None
+        if auth_svc is None or not self._clients:
+            return
         for client in list(self._clients.values()):
-            if client.machine_id is None or client.machine_id == machine_id:
-                self._enqueue_for_client(client, message)
+            if not client.raw_token:
+                continue
+            try:
+                auth_svc.authenticate_token(client.raw_token)
+            except Exception:
+                self._clients.pop(id(client), None)
+                try:
+                    await client.websocket.close(code=4401, reason="Session expired or disabled")
+                except Exception:
+                    pass
 
     async def _broadcast_loop(self) -> None:
-        """Periodically inspect in-memory machine state and emit delta events."""
+        """Periodically inspect in-memory machine state, persist AI transitions, and emit deltas."""
+        tick_counter = 0
         try:
             while self._running:
                 await asyncio.sleep(self._broadcast_interval_seconds)
-                await self._poll_and_emit_deltas()
+                tick_counter += 1
+                try:
+                    if tick_counter % 20 == 0:
+                        await self._validate_active_sessions()
+                    await self._poll_and_emit_deltas()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Error in WebSocket broadcaster loop")
         except asyncio.CancelledError:
             raise
 
     async def _poll_and_emit_deltas(self) -> None:
-        if not self._clients:
-            return
         active_ids = set(self._machine_manager.list_machine_ids())
         for stale_id in list(self._last_observed.keys()):
             if stale_id not in active_ids:
                 self._last_observed.pop(stale_id, None)
+
+        ev_svc = self._get_event_service() if self._get_event_service else None
 
         for mid in active_ids:
             try:
@@ -219,6 +344,19 @@ class WebSocketManager:
             payload = resp.model_dump(by_alias=True)
 
             if prev is None:
+                if ev_svc is not None and (
+                    resp.emergency_lockout
+                    or (resp.current_status.value == "SLOWED" and resp.ai_slowed)
+                    or resp.risk_level in ("WARNING", "CRITICAL")
+                    or resp.last_error
+                ):
+                    await ev_svc.handle_autonomous_transition(
+                        machine_resp=payload,
+                        prev_status="IDLE",
+                        prev_risk="NORMAL",
+                        prev_lockout=False,
+                        prev_err=None,
+                    )
                 await self.emit_event("machine_update", mid, payload)
                 continue
 
@@ -234,16 +372,23 @@ class WebSocketManager:
                 _prev_scen,
             ) = prev
 
-            if resp.emergency_lockout and not prev_lockout:
-                await self.emit_event("emergency_shutdown", mid, payload)
-            elif resp.current_status.value != prev_status:
-                await self.emit_event("machine_state_change", mid, payload)
+            # Persist autonomous AI / simulation transitions & generate notifications regardless of connected WS clients
+            if ev_svc is not None and (
+                (resp.emergency_lockout and not prev_lockout)
+                or (resp.current_status.value == "SLOWED" and prev_status != "SLOWED" and resp.ai_slowed)
+                or (resp.risk_level in ("WARNING", "CRITICAL") and resp.risk_level != prev_risk)
+                or (resp.last_error and resp.last_error != prev_err)
+            ):
+                await ev_svc.handle_autonomous_transition(
+                    machine_resp=payload,
+                    prev_status=prev_status,
+                    prev_risk=prev_risk,
+                    prev_lockout=prev_lockout,
+                    prev_err=prev_err,
+                )
 
-            if resp.risk_level in ("WARNING", "CRITICAL") and resp.risk_level != prev_risk:
-                await self.emit_event("maintenance_warning", mid, payload)
-
-            if resp.last_error and resp.last_error != prev_err:
-                await self.emit_event("simulation_error", mid, payload)
+            if not self._clients:
+                continue
 
             if resp.tick_count != prev_tick:
                 await self.emit_event("telemetry_update", mid, payload)

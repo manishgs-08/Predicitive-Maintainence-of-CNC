@@ -198,9 +198,9 @@ class RecoverMachineRequest(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
-                "authorized_by": "operator-01",
                 "notes": "Inspected spindle and replaced cutting insert",
                 "reset_tool_wear": True,
+                "confirm_recovery": True,
             }
         }
     )
@@ -209,13 +209,21 @@ class RecoverMachineRequest(BaseModel):
         default=None,
         max_length=120,
         description=(
-            "Operator-provided audit label (not verified authentication in this local prototype)."
+            "Ignored for authorization; backend always records the authenticated technician identity."
         ),
+    )
+    request_id: str | None = Field(
+        default=None,
+        description="Optional maintenance request ID associated with this recovery.",
     )
     notes: str | None = Field(default=None, max_length=500)
     reset_tool_wear: bool = Field(
         default=False,
         description="Explicitly reset accumulated tool wear to 0.0 during maintenance.",
+    )
+    confirm_recovery: bool = Field(
+        default=True,
+        description="Explicit technician confirmation that maintenance inspection is complete.",
     )
 
 
@@ -514,3 +522,139 @@ class ScenariosResponse(BaseModel):
     scenarios: list[ScenarioInfo]
     machine_states: list[str]
     machine_types: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Authentication, Users, Assignments, Maintenance, Notifications & Audit
+# ---------------------------------------------------------------------------
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=120)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class UserResponse(BaseModel):
+    user_id: str
+    full_name: str
+    username: str
+    email: str | None = None
+    role: Literal["WORKER", "MANAGER", "TECHNICIAN"]
+    is_active: bool
+    created_at: str
+    updated_at: str
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_at: str
+    session_id: str
+    user: UserResponse
+
+
+class WsTicketResponse(BaseModel):
+    ticket: str
+    expires_in_seconds: int
+
+
+class CreateUserRequest(BaseModel):
+    full_name: str = Field(..., min_length=1, max_length=120)
+    username: str = Field(..., min_length=2, max_length=64)
+    email: str | None = Field(default=None, max_length=160)
+    password: str = Field(..., min_length=4, max_length=256)
+    role: str = Field(default="WORKER")
+
+
+class UpdateUserRequest(BaseModel):
+    full_name: str | None = Field(default=None, min_length=1, max_length=120)
+    email: str | None = Field(default=None, max_length=160)
+    is_active: bool | None = None
+    role: str | None = None  # Explicitly rejected by service if supplied
+
+
+class AssignmentCreateRequest(BaseModel):
+    machine_id: str = Field(..., min_length=1, max_length=64)
+    worker_id: str | None = None
+    technician_id: str | None = None
+
+
+class AssignmentUpdateRequest(BaseModel):
+    worker_id: str | None = None
+    technician_id: str | None = None
+
+
+class AssignmentResponse(BaseModel):
+    assignment_id: str
+    machine_id: str
+    worker_id: str | None = None
+    technician_id: str | None = None
+    worker_username: str | None = None
+    worker_name: str | None = None
+    technician_username: str | None = None
+    technician_name: str | None = None
+    assigned_by: str
+    assigned_at: str
+    updated_at: str
+    is_active: bool
+
+
+class MaintenanceRequestCreate(BaseModel):
+    machine_id: str = Field(..., min_length=1, max_length=64)
+    issue_category: str = Field(..., min_length=2, max_length=100)
+    issue_description: str = Field(..., min_length=3, max_length=1000)
+    notes: str | None = Field(default=None, max_length=500)
+    priority: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "MEDIUM"
+
+
+class MaintenanceAssignRequest(BaseModel):
+    technician_id: str = Field(..., min_length=1)
+    priority: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] | None = None
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class MaintenanceRecordCreate(BaseModel):
+    inspection_notes: str = Field(..., min_length=3, max_length=1000)
+    diagnosed_issue: str = Field(..., min_length=2, max_length=500)
+    maintenance_performed: str = Field(..., min_length=2, max_length=1000)
+    tool_replaced: bool = False
+    awaiting_recovery: bool = True
+
+
+class MaintenanceCompleteRequest(BaseModel):
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class NotificationResponse(BaseModel):
+    notification_id: str
+    recipient_user_id: str
+    machine_id: str | None = None
+    maintenance_request_id: str | None = None
+    incident_id: str | None = None
+    event_id: str | None = None
+    event_type: str
+    severity: Literal["INFO", "SUCCESS", "WARNING", "HIGH", "CRITICAL"]
+    title: str
+    message: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+    is_read: bool
+    read_at: str | None = None
+    is_acknowledged: bool
+    acknowledged_at: str | None = None
+
+
+class UnreadCountResponse(BaseModel):
+    unread_count: int
+
+
+class AuditRecordResponse(BaseModel):
+    audit_id: str
+    acting_user_id: str | None = None
+    acting_username: str | None = None
+    acting_role: str | None = None
+    machine_id: str | None = None
+    operation: str
+    operation_result: Literal["SUCCESS", "DENIED", "FAILED"]
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    timestamp: str

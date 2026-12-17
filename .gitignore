@@ -16,3 +16,28 @@ venv/
 # Python
 *.pyc
 .DS_Store
+
+# Runtime SQLite databases, logs & local secrets
+data/runtime/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.*
+*.pem
+*.key
+
+# Testing & build artifacts for future frontend
+.pytest_cache/
+.coverage
+htmlcov/
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.env*
+playwright-report/
+test-results/
+.playwright/

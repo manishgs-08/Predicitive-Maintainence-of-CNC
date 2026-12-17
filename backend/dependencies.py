@@ -39,6 +39,42 @@ def get_max_machines(request: Request) -> int:
     return int(getattr(request.app.state, "max_machines", 25))
 
 
+def get_db_manager(request: Request):
+    return request.app.state.db_manager
+
+
+def get_assignments_repo(request: Request):
+    return request.app.state.assignments_repo
+
+
+def get_machines_repo(request: Request):
+    return request.app.state.machines_repo
+
+
+def get_user_service(request: Request):
+    return request.app.state.user_service
+
+
+def get_assignment_service(request: Request):
+    return request.app.state.assignment_service
+
+
+def get_maintenance_service(request: Request):
+    return request.app.state.maintenance_service
+
+
+def get_notification_service(request: Request):
+    return request.app.state.notification_service
+
+
+def get_audit_service(request: Request):
+    return request.app.state.audit_service
+
+
+def get_event_service(request: Request):
+    return request.app.state.event_service
+
+
 def _resolve_recommended_action(
     risk_level: str,
     failure_probability: float | None,
@@ -321,9 +357,15 @@ def build_control_history_items(
     return total, items
 
 
-def build_fleet_summary(manager: MachineManager) -> FleetSummaryResponse:
-    """Compute fleet-level statistics directly from live machine states."""
+def build_fleet_summary(
+    manager: MachineManager,
+    *,
+    allowed_machine_ids: set[str] | None = None,
+) -> FleetSummaryResponse:
+    """Compute fleet-level statistics directly from live machine states within authorized scope."""
     statuses = manager.get_all_machines_status()
+    if allowed_machine_ids is not None:
+        statuses = [st for st in statuses if str(st["machine_id"]) in allowed_machine_ids]
     counts_by_state = {
         "RUNNING": 0,
         "SLOWED": 0,

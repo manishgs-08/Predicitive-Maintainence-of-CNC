@@ -1,12 +1,16 @@
-"""Stateless manual failure prediction and SHAP explanation endpoint."""
+"""Stateless manual failure prediction and SHAP explanation endpoint (Manager & Technician only)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
+from backend.auth.authentication import get_current_user
+from backend.auth.permissions import require_roles
+from backend.database.models import UserRole
 from backend.schemas import (
     ErrorResponse,
     ManualPredictRequest,
@@ -28,17 +32,23 @@ router = APIRouter(prefix="/api/v1", tags=["Predictions"])
 @router.post(
     "/predict",
     response_model=ManualPredictResponse,
-    summary="Run manual failure prediction and optional SHAP explanation",
+    summary="Run manual failure prediction and optional SHAP explanation (Manager/Technician only)",
     description=(
         "Evaluates a 6-feature AI4I reading using the trained XGBoost model and optional "
         "TreeSHAP explainer without modifying any registered CNC machine."
     ),
     responses={
+        401: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
         422: {"model": ErrorResponse, "description": "Invalid sensor input"},
         503: {"model": ErrorResponse, "description": "Prediction model unavailable"},
     },
 )
-async def predict_manual(payload: ManualPredictRequest) -> ManualPredictResponse:
+async def predict_manual(
+    payload: ManualPredictRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> ManualPredictResponse:
+    require_roles(current_user, UserRole.MANAGER, UserRole.TECHNICIAN)
     raw_input = payload.to_model_input()
     try:
         validated = validate_machine_input(raw_input)
