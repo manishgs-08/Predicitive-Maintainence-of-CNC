@@ -194,7 +194,16 @@ class TestMachineManager(unittest.IsolatedAsyncioTestCase):
             self.manager.start_machine("CNC-ERR"),
             self.manager.start_machine("CNC-OK"),
         )
-        await asyncio.sleep(0.08)
+
+        # Wait deterministically (bounded) for CNC-ERR to fail/stop and CNC-OK to advance > 3 ticks,
+        # avoiding Windows 15.6ms timer granularity flakiness from a fixed 80ms sleep.
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while asyncio.get_running_loop().time() < deadline:
+            err_status = self.manager.get_machine_status("CNC-ERR")
+            ok_status = self.manager.get_machine_status("CNC-OK")
+            if not err_status["task_running"] and ok_status["tick_count"] > 3:
+                break
+            await asyncio.sleep(0.02)
 
         err_status = self.manager.get_machine_status("CNC-ERR")
         ok_status = self.manager.get_machine_status("CNC-OK")
