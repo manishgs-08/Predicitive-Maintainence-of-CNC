@@ -1,3 +1,4 @@
+import threading
 import joblib
 import pandas as pd
 
@@ -15,6 +16,8 @@ model = joblib.load(MODEL_PATH)
 preprocessor = joblib.load(PREPROCESSOR_PATH)
 features = joblib.load(FEATURES_PATH)
 
+_PREDICTION_LOCK = threading.Lock()
+
 
 def predict_machine_failure(machine_data):
 
@@ -24,14 +27,15 @@ def predict_machine_failure(machine_data):
         columns=features
     )
 
-    # Preprocess input
-    processed_data = preprocessor.transform(input_df)
+    with _PREDICTION_LOCK:
+        # Preprocess input
+        processed_data = preprocessor.transform(input_df)
 
-    # Predict failure
-    prediction = model.predict(processed_data)[0]
+        # Predict failure
+        prediction = model.predict(processed_data)[0]
 
-    # Calculate failure probability
-    probability = model.predict_proba(processed_data)[0][1]
+        # Calculate failure probability
+        probability = model.predict_proba(processed_data)[0][1]
 
     # Prepare result
     result = {
