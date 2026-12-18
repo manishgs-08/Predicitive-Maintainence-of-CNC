@@ -37,7 +37,9 @@ htmlcov/
 node_modules/
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 frontend/.env*
 playwright-report/
 test-results/
 .playwright/
+FRONTEND_INTEGRATION_GUIDE.md

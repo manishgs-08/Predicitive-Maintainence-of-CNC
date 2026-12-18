@@ -127,6 +127,9 @@ async def create_maintenance_record(
         diagnosed_issue=payload.diagnosed_issue,
         maintenance_performed=payload.maintenance_performed,
         tool_replaced=payload.tool_replaced,
+        mechanical_repair=payload.mechanical_repair,
+        cooling_serviced=payload.cooling_serviced,
+        full_overhaul=payload.full_overhaul,
         awaiting_recovery=payload.awaiting_recovery,
     )
 
@@ -163,6 +166,8 @@ async def approve_request_recovery(
         request_id=request_id,
         notes=req.notes,
         reset_tool_wear=req.reset_tool_wear,
+        resolve_fault_scenario=req.resolve_fault_scenario,
+        allow_unresolved_override=req.allow_unresolved_override,
         confirm_recovery=req.confirm_recovery,
         build_machine_fn=build_machine_response,
     )

@@ -108,12 +108,20 @@ class ClosedLoopController:
         self._critical_streak = 0
         self._normal_streak = 0
         self._prediction_fault_streak = 0
+        self._slowdown_count = 0
+        self._warning_streak = 0
+        self._hold_slowed_for_maintenance = False
+        self._ticks_since_resume: int | None = None
 
     def reset(self) -> None:
         """Reset hysteresis and fault confirmation counters."""
         self._critical_streak = 0
         self._normal_streak = 0
         self._prediction_fault_streak = 0
+        self._slowdown_count = 0
+        self._warning_streak = 0
+        self._hold_slowed_for_maintenance = False
+        self._ticks_since_resume = None
 
     def _validate_prediction_payload(
         self,
@@ -248,11 +256,18 @@ class ClosedLoopController:
         elif risk_level == "CRITICAL":
             self._normal_streak = 0
             self._critical_streak += 1
+            self._warning_streak += 1
             if machine.current_status == MachineState.RUNNING:
                 if self._critical_streak >= self.critical_confirm_ticks:
                     machine.reduce_speed(
                         speed_factor=self.slow_speed_factor, by_ai=True
                     )
+                    self._slowdown_count += 1
+                    if self._slowdown_count >= 2 and (
+                        self._ticks_since_resume is None or self._ticks_since_resume < 10
+                    ):
+                        self._hold_slowed_for_maintenance = True
+                    self._ticks_since_resume = None
                     executed_action = "REDUCE_SPEED"
                     state_changed = True
                     reason = (
@@ -268,7 +283,11 @@ class ClosedLoopController:
                         "awaiting confirmation before speed reduction."
                     )
             else:
-                executed_action = "MAINTAIN_SLOWED"
+                executed_action = (
+                    "HOLD_SLOWED_MAINTENANCE"
+                    if self._hold_slowed_for_maintenance
+                    else "MAINTAIN_SLOWED"
+                )
                 reason = (
                     f"Critical risk persists ({failure_probability:.2f}%); "
                     "maintaining SLOWED operating state."
@@ -282,12 +301,20 @@ class ClosedLoopController:
         elif risk_level == "WARNING":
             self._critical_streak = 0
             self._normal_streak = 0
+            self._warning_streak += 1
             if machine.current_status == MachineState.SLOWED:
-                executed_action = "MAINTAIN_SLOWED_WARNING"
-                reason = (
-                    f"Warning risk ({failure_probability:.2f}%); holding SLOWED state "
-                    "and recommending preventive maintenance."
-                )
+                if self._hold_slowed_for_maintenance:
+                    executed_action = "HOLD_SLOWED_MAINTENANCE"
+                    reason = (
+                        f"Warning risk ({failure_probability:.2f}%) with persistent degradation; "
+                        "holding protective SLOWED speed until maintenance."
+                    )
+                else:
+                    executed_action = "MAINTAIN_SLOWED_WARNING"
+                    reason = (
+                        f"Warning risk ({failure_probability:.2f}%); holding SLOWED state "
+                        "and recommending preventive maintenance."
+                    )
             else:
                 executed_action = "WARN_MAINTENANCE"
                 reason = (
@@ -303,30 +330,23 @@ class ClosedLoopController:
         else:
             # NORMAL (< 20%)
             self._critical_streak = 0
+            persistent_degradation = (
+                machine.tool_wear >= 190.0
+                or getattr(machine, "mechanical_degradation", 0.0) >= 0.45
+                or getattr(machine, "thermal_degradation", 0.0) >= 0.45
+            )
             if machine.current_status == MachineState.SLOWED:
                 if machine.ai_slowed:
-                    self._normal_streak += 1
-                    if self._normal_streak >= self.recovery_confirm_ticks:
-                        machine.start()
+                    if self._hold_slowed_for_maintenance or persistent_degradation:
+                        self._hold_slowed_for_maintenance = True
                         self._normal_streak = 0
-                        executed_action = "RESUME_NORMAL_SPEED"
-                        state_changed = True
-                        reason = (
-                            f"Sustained normal risk ({self.recovery_confirm_ticks} ticks, "
-                            f"prob={failure_probability:.2f}%); resumed RUNNING state."
+                        executed_action = "HOLD_SLOWED_MAINTENANCE"
+                        recommended_action = (
+                            "Hold reduced speed and schedule maintenance; underlying degradation remains active"
                         )
-                        machine.update_state(
-                            failure_probability=failure_probability,
-                            risk_level="NORMAL",
-                            control_action=executed_action,
-                            maintenance_required=False,
-                        )
-                    else:
-                        executed_action = "RECOVERY_CONFIRMATION_PENDING"
                         reason = (
-                            f"Normal risk ({failure_probability:.2f}%, "
-                            f"{self._normal_streak}/{self.recovery_confirm_ticks} ticks); "
-                            "holding SLOWED until stability is confirmed."
+                            f"Risk reduced at 50% speed ({failure_probability:.2f}%), but persistent wear/degradation "
+                            "or repeated critical slowdowns prevent safe return to 100% speed until maintenance."
                         )
                         machine.update_state(
                             failure_probability=failure_probability,
@@ -334,6 +354,37 @@ class ClosedLoopController:
                             control_action=executed_action,
                             maintenance_required=True,
                         )
+                    else:
+                        self._normal_streak += 1
+                        if self._normal_streak >= self.recovery_confirm_ticks:
+                            machine.start()
+                            self._normal_streak = 0
+                            self._ticks_since_resume = 0
+                            executed_action = "RESUME_NORMAL_SPEED"
+                            state_changed = True
+                            reason = (
+                                f"Sustained normal risk ({self.recovery_confirm_ticks} ticks, "
+                                f"prob={failure_probability:.2f}%); resumed RUNNING state."
+                            )
+                            machine.update_state(
+                                failure_probability=failure_probability,
+                                risk_level="NORMAL",
+                                control_action=executed_action,
+                                maintenance_required=False,
+                            )
+                        else:
+                            executed_action = "RECOVERY_CONFIRMATION_PENDING"
+                            reason = (
+                                f"Normal risk ({failure_probability:.2f}%, "
+                                f"{self._normal_streak}/{self.recovery_confirm_ticks} ticks); "
+                                "holding SLOWED until stability is confirmed."
+                            )
+                            machine.update_state(
+                                failure_probability=failure_probability,
+                                risk_level="NORMAL",
+                                control_action=executed_action,
+                                maintenance_required=True,
+                            )
                 else:
                     executed_action = "MAINTAIN_MANUAL_SLOWED"
                     reason = (
@@ -347,17 +398,37 @@ class ClosedLoopController:
                     )
             else:
                 self._normal_streak = 0
-                executed_action = "CONTINUE_NORMAL"
-                reason = (
-                    f"Normal risk ({failure_probability:.2f}% < 20.0%); "
-                    "continuing normal operation."
-                )
-                machine.update_state(
-                    failure_probability=failure_probability,
-                    risk_level="NORMAL",
-                    control_action=executed_action,
-                    maintenance_required=False,
-                )
+                if self._ticks_since_resume is not None:
+                    self._ticks_since_resume += 1
+                    if self._ticks_since_resume >= 10:
+                        # Sustained healthy operation proves earlier disturbance was temporary.
+                        self._slowdown_count = 0
+                        self._ticks_since_resume = None
+                if persistent_degradation or self._warning_streak >= 3:
+                    executed_action = "CONTINUE_NORMAL"
+                    reason = (
+                        f"Normal instantaneous risk ({failure_probability:.2f}%), retaining preventive "
+                        "maintenance flag due to accumulated wear or repeated prior warnings."
+                    )
+                    machine.update_state(
+                        failure_probability=failure_probability,
+                        risk_level="NORMAL",
+                        control_action=executed_action,
+                        maintenance_required=True,
+                    )
+                else:
+                    self._warning_streak = 0
+                    executed_action = "CONTINUE_NORMAL"
+                    reason = (
+                        f"Normal risk ({failure_probability:.2f}% < 20.0%); "
+                        "continuing normal operation."
+                    )
+                    machine.update_state(
+                        failure_probability=failure_probability,
+                        risk_level="NORMAL",
+                        control_action=executed_action,
+                        maintenance_required=False,
+                    )
 
         return {
             "machine_id": machine.machine_id,

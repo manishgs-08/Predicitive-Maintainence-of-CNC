@@ -38,6 +38,7 @@ interface FleetContextValue {
   scenariosMeta: ScenariosResponse | null;
   wsState: WsConnectionState;
   wsDetail: string | null;
+  lastSyncedAt: string | null;
   initialLoading: boolean;
   reconcileError: string | null;
   toasts: ToastMessage[];
@@ -54,9 +55,10 @@ const FleetContext = createContext<FleetContextValue | undefined>(undefined);
 
 function isNewerMachineUpdate(existing: MachineResponse | undefined, incoming: MachineResponse): boolean {
   if (!existing) return true;
-  // Allow status/lockout/explanation changes at the same tick, or higher tick_count
   if (incoming.tick_count < existing.tick_count) {
-    // Only reject if timestamp is strictly older
+    return false;
+  }
+  if (incoming.tick_count === existing.tick_count) {
     const incTime = Date.parse(incoming.timestamp);
     const curTime = Date.parse(existing.timestamp);
     if (!Number.isNaN(incTime) && !Number.isNaN(curTime) && incTime < curTime) {
@@ -92,6 +94,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   const [scenariosMeta, setScenariosMeta] = useState<ScenariosResponse | null>(null);
   const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
   const [wsDetail, setWsDetail] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [initialLoading, setInitialLoading] = useState<boolean>(false);
   const [reconcileError, setReconcileError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -107,11 +110,11 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   const pushToast = useCallback(
     (toast: Omit<ToastMessage, 'id'>) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      setToasts((prev) => [...prev.slice(-4), { ...toast, id }]);
+      setToasts((prev) => [...prev.slice(-1), { ...toast, id }]);
       if (toast.severity === 'INFO' || toast.severity === 'SUCCESS' || toast.severity === 'WARNING') {
         window.setTimeout(() => {
           dismissToast(id);
-        }, 6500);
+        }, 4200);
       }
     },
     [dismissToast],
@@ -156,6 +159,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       setNotifications(sortNotifications(notifsRes));
       setUnreadCount(unreadRes.unread_count);
       setScenariosMeta(scenariosRes);
+      setLastSyncedAt(new Date().toISOString());
       setReconcileError(null);
     } catch (err) {
       setReconcileError(err instanceof Error ? err.message : 'Failed to synchronize fleet data');
@@ -183,6 +187,9 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
         stateVersionByMachineRef.current.set(envelope.machine_id, envelope.state_version);
       }
 
+      if (envelope.event) {
+        setLastSyncedAt(new Date().toISOString());
+      }
       switch (envelope.event) {
         case 'initial_snapshot': {
           const snap = envelope.data as InitialSnapshotPayload;
@@ -328,12 +335,16 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     if (!user || !token) {
       wsClientRef.current?.stop();
       wsClientRef.current = null;
+      seenEventIdsRef.current.clear();
+      stateVersionByMachineRef.current.clear();
       setMachines([]);
       setSummary(null);
       setAssignments([]);
       setMaintenanceRequests([]);
       setNotifications([]);
       setUnreadCount(0);
+      setToasts([]);
+      setLastSyncedAt(null);
       setWsState('disconnected');
       setWsDetail(null);
       return;
@@ -409,6 +420,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       scenariosMeta,
       wsState,
       wsDetail,
+      lastSyncedAt,
       initialLoading,
       reconcileError,
       toasts,
@@ -430,6 +442,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       scenariosMeta,
       wsState,
       wsDetail,
+      lastSyncedAt,
       initialLoading,
       reconcileError,
       toasts,

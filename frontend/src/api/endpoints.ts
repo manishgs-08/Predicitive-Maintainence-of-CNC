@@ -161,10 +161,17 @@ export const recoverMachine = (machineId: string, payload: RecoverMachineRequest
     body: payload,
   });
 
-export const changeMachineScenario = (machineId: string, scenario: string) =>
+export const changeMachineScenario = (
+  machineId: string,
+  scenario: string,
+  degradationRateMultiplier?: number,
+) =>
   apiRequest<MachineResponse>(`/api/v1/machines/${encodeURIComponent(machineId)}/scenario`, {
     method: 'PATCH',
-    body: { scenario },
+    body:
+      degradationRateMultiplier !== undefined
+        ? { scenario, degradation_rate_multiplier: degradationRateMultiplier }
+        : { scenario },
   });
 
 // Telemetry, Prediction, SHAP & Control History

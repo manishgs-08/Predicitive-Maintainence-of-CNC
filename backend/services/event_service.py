@@ -53,6 +53,17 @@ class EventService:
             tool_wear=float(status_dict.get("tool_wear", 0.0)),
             speed_factor=float(status_dict.get("speed_factor", 1.0)),
             last_maintenance_notes=status_dict.get("last_maintenance_notes"),
+            mechanical_degradation=float(status_dict.get("mechanical_degradation", 0.0)),
+            thermal_degradation=float(status_dict.get("thermal_degradation", 0.0)),
+            wear_acceleration_factor=float(status_dict.get("wear_acceleration_factor", 1.0)),
+            operating_time_seconds=float(status_dict.get("operating_time_seconds", 0.0)),
+            tick_count=int(status_dict.get("tick_count", 0)),
+            degradation_profile=str(status_dict.get("degradation_profile", "balanced")),
+            degradation_rate_multiplier=float(status_dict.get("degradation_rate_multiplier", 1.0)),
+            air_temperature=float(status_dict.get("air_temperature", 300.0)),
+            process_temperature=float(status_dict.get("process_temperature", 300.0)),
+            current_risk_level=str(status_dict.get("current_risk_level", "NORMAL")),
+            failure_probability=status_dict.get("current_failure_probability"),
         )
 
     async def publish_event(
@@ -92,6 +103,14 @@ class EventService:
 
         ws_mgr = self._get_ws_manager()
         if ws_mgr is not None:
+            if (
+                machine_id
+                and isinstance(data, dict)
+                and "current_status" in data
+                and "tick_count" in data
+                and hasattr(ws_mgr, "sync_observed_snapshot")
+            ):
+                ws_mgr.sync_observed_snapshot(machine_id, data)
             await ws_mgr.broadcast_authorized_event(
                 envelope,
                 extra_recipient_user_ids=extra_recipient_user_ids,
@@ -118,35 +137,83 @@ class EventService:
         tick = machine_resp.get("tick_count", 0)
         cur_err = machine_resp.get("last_error")
 
-        # Always keep persistent DB safety state synchronized
+        # Always keep persistent DB safety & degradation state synchronized
+        readings = machine_resp.get("latest_sensor_readings") or {}
+        deg = machine_resp.get("degradation_state") or {}
         self.machines_repo.sync_runtime_state(
             machine_id=mid,
             scenario=str(machine_resp.get("scenario", "normal")),
             current_status=cur_status,
             emergency_lockout=cur_lockout,
             maintenance_required=bool(machine_resp.get("maintenance_required", False)),
-            tool_wear=float((machine_resp.get("latest_sensor_readings") or {}).get("Tool wear [min]") or 0.0),
+            tool_wear=float(readings.get("Tool wear [min]") or 0.0),
             speed_factor=float(machine_resp.get("speed_factor", 1.0)),
             last_maintenance_notes=machine_resp.get("last_maintenance_notes"),
+            mechanical_degradation=float(deg.get("mechanical_degradation", 0.0)),
+            thermal_degradation=float(deg.get("thermal_degradation", 0.0)),
+            wear_acceleration_factor=float(deg.get("wear_acceleration_factor", 1.0)),
+            operating_time_seconds=float(deg.get("operating_time_seconds", 0.0)),
+            tick_count=int(tick or 0),
+            degradation_profile=str(deg.get("degradation_profile", "balanced")),
+            degradation_rate_multiplier=float(deg.get("degradation_rate_multiplier", 1.0)),
+            air_temperature=float(readings.get("Air temperature [K]") or 300.0),
+            process_temperature=float(readings.get("Process temperature [K]") or 300.0),
+            current_risk_level=cur_risk,
+            failure_probability=float(prob) if isinstance(prob, (int, float)) else None,
         )
 
         maint_svc = self._get_maintenance_service()
 
         # 1) Emergency shutdown & lockout
         if cur_lockout and not prev_lockout:
+            existing_critical = [
+                r
+                for r in maint_svc.maintenance_repo.list_requests(machine_id=mid, limit=10)
+                if r.get("priority") == "CRITICAL" and r.get("status") not in ("COMPLETED", "CANCELLED")
+            ]
+            if existing_critical:
+                return
+
+            post_recovery_relockout = False
+            relock_causes: list[str] = []
+            try:
+                entry = maint_svc.machine_manager._get_entry(mid)
+                baseline = getattr(entry.engine, "recovery_tick_baseline", None)
+                if baseline is not None and (int(tick) - int(baseline)) <= 5:
+                    post_recovery_relockout = True
+            except Exception:
+                pass
+            active_scenario = str(machine_resp.get("scenario", "normal"))
+            readings = machine_resp.get("latest_sensor_readings") or {}
+            wear_val = float(readings.get("Tool wear [min]") or 0.0)
+            if active_scenario != "normal":
+                relock_causes.append(f"fault scenario '{active_scenario}' is still active")
+            if wear_val >= 150.0:
+                relock_causes.append(f"tool wear remains elevated ({wear_val:.1f} min)")
+            cause_detail = (
+                f" Underlying cause: {'; '.join(relock_causes)}."
+                if relock_causes
+                else ""
+            )
+            relock_prefix = (
+                "Post-recovery re-lockout: machine entered emergency lockout again shortly after recovery approval. "
+                if post_recovery_relockout
+                else ""
+            )
+
             incident_id = f"ai-emergency-{mid}"
+            prob_str = f"{float(prob):.2f}%" if isinstance(prob, (int, float)) else "Unavailable"
             req, _created = maint_svc.create_or_update_ai_request(
                 machine_id=mid,
                 incident_key=incident_id,
                 priority="CRITICAL",
                 issue_category="AI_EMERGENCY_SHUTDOWN",
                 issue_description=(
-                    f"Autonomous AI emergency shutdown triggered on {mid} at tick #{tick} "
-                    f"(failure probability {prob if prob is not None else 'N/A'}%)."
+                    f"{relock_prefix}Autonomous AI emergency shutdown triggered on {mid} at tick #{tick} "
+                    f"(failure probability {prob_str}).{cause_detail}"
                 ),
             )
             event_id = str(uuid.uuid4())
-            prob_str = f"{float(prob):.2f}%" if isinstance(prob, (int, float)) else "Unavailable"
             notifs = self.notification_service.dispatch_for_incident(
                 event_id=event_id,
                 event_type="emergency_shutdown",
@@ -162,16 +229,16 @@ class EventService:
                 },
                 message_by_role={
                     "WORKER": (
-                        f"Your machine {mid} has been automatically stopped due to a high failure risk. "
+                        f"{'Machine ' + mid + ' entered emergency lockout again after restart because an underlying fault condition remains unresolved. ' if post_recovery_relockout else f'Your machine {mid} has been automatically stopped due to a high failure risk. '}"
                         "Do not restart the machine. Wait for maintenance clearance."
                     ),
                     "MANAGER": (
-                        f"Machine {mid} entered Emergency Lockout (Failure probability: {prob_str}). "
+                        f"{relock_prefix}Machine {mid} entered Emergency Lockout (Failure probability: {prob_str}).{cause_detail} "
                         "Maintenance intervention and technician assignment required."
                     ),
                     "TECHNICIAN": (
-                        f"Machine {mid} entered Emergency Lockout (Failure probability: {prob_str}). "
-                        "Inspect telemetry, SHAP diagnostics, and maintenance task."
+                        f"{relock_prefix}Machine {mid} entered Emergency Lockout (Failure probability: {prob_str}).{cause_detail} "
+                        "Verify fault scenario, sensor conditions, and tool wear before approving recovery."
                     ),
                 },
                 metadata={
@@ -180,6 +247,7 @@ class EventService:
                     "emergency_lockout": True,
                     "failure_probability": prob,
                     "tick_count": tick,
+                    "post_recovery_relockout": post_recovery_relockout,
                     "maintenance_request_id": req["request_id"],
                     "incident_resolved": False,
                 },

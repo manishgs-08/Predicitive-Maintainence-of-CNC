@@ -6,9 +6,12 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 from typing import Any
+import zlib
+
+import numpy as np
 
 from simulation.cnc_machine import CNCMachine, MachineState
-from simulation.sensor_generator import SensorGenerator, SimulationScenario
+from simulation.sensor_generator import SensorGenerator, SimulationScenario, pick_degradation_profile
 from simulation.simulation_engine import (
     AIPipelineFn,
     ExplainerFn,
@@ -39,6 +42,7 @@ class _ManagedMachine:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: asyncio.Task[list[dict[str, Any]]] | None = None
     last_error: str | None = None
+    auto_rotate_profile: bool = True
 
 
 class MachineManager:
@@ -79,18 +83,38 @@ class MachineManager:
         shap_enabled: bool = True,
         critical_confirm_ticks: int = 2,
         recovery_confirm_ticks: int = 3,
+        degradation_profile: str = "auto",
+        degradation_rate_multiplier: float = 1.0,
     ) -> dict[str, Any]:
         """Register a new independent virtual CNC machine with its own generator and engine."""
         clean_id = self._validate_machine_id(machine_id)
         if clean_id in self._machines:
             raise DuplicateMachineError(f"Machine '{clean_id}' is already registered.")
 
+        id_mix = zlib.crc32(clean_id.encode("utf-8"))
+        effective_seed = id_mix if seed is None else int(seed)
+        sensor_generator = SensorGenerator(seed=effective_seed)
+        clean_prof = (degradation_profile or "auto").strip().lower()
+        auto_rotate = clean_prof == "auto"
+        profile_seed = (
+            id_mix
+            if seed is None
+            else ((int(seed) * 2654435761) ^ id_mix) & 0xFFFFFFFF
+        )
+        profile_rng = np.random.default_rng(profile_seed)
+        resolved_profile = (
+            pick_degradation_profile(profile_rng)
+            if auto_rotate
+            else clean_prof
+        )
+
         machine = CNCMachine(
             machine_id=clean_id,
             machine_name=machine_name,
             machine_type=machine_type,
+            degradation_profile=resolved_profile,
+            degradation_rate_multiplier=degradation_rate_multiplier,
         )
-        sensor_generator = SensorGenerator(seed=seed)
         active_controller = controller or ClosedLoopController(
             critical_confirm_ticks=critical_confirm_ticks,
             recovery_confirm_ticks=recovery_confirm_ticks,
@@ -114,6 +138,7 @@ class MachineManager:
             machine=machine,
             sensor_generator=sensor_generator,
             engine=engine,
+            auto_rotate_profile=auto_rotate,
         )
         return machine.get_status()
 
@@ -300,11 +325,16 @@ class MachineManager:
             return self._build_status_unlocked(entry)
 
     async def enter_maintenance(self, machine_id: str) -> dict[str, Any]:
-        """Transition an IDLE or STOPPED machine into MAINTENANCE."""
+        """Stop active background loop and transition an IDLE or STOPPED machine into MAINTENANCE."""
         entry = self._get_entry(machine_id)
+        task_to_await: asyncio.Task[list[dict[str, Any]]] | None = None
         async with entry.lock:
             previous_state = entry.machine.current_status.value
             entry.machine.enter_maintenance()
+            if entry.task is not None and not entry.task.done():
+                entry.engine.stop_engine()
+                entry.task.cancel()
+                task_to_await = entry.task
             entry.engine.record_manual_control_event(
                 previous_state=previous_state,
                 new_state=entry.machine.current_status.value,
@@ -312,7 +342,11 @@ class MachineManager:
                 recommended_action="Perform machine inspection and maintenance",
                 reason="Machine placed into MAINTENANCE mode",
             )
-            return self._build_status_unlocked(entry)
+
+        if task_to_await is not None:
+            await asyncio.gather(task_to_await, return_exceptions=True)
+        await entry.engine.cleanup_async(wait_timeout=0.0)
+        return self.get_machine_status(machine_id)
 
     async def approve_recovery(
         self,
@@ -320,24 +354,80 @@ class MachineManager:
         notes: str | None = None,
         reset_tool_wear: bool = False,
         authorized_by: str | None = None,
+        resolve_fault_scenario: bool = True,
+        repair_mechanical: bool = False,
+        repair_cooling: bool = False,
+        resolve_degradation: bool = True,
+        cool_temperatures: bool | None = None,
+        rotate_profile_on_full_recovery: bool = True,
     ) -> dict[str, Any]:
-        """Clear emergency lockout/maintenance on a single machine."""
+        """Clear emergency lockout/maintenance, apply targeted repairs, and return to IDLE."""
         entry = self._get_entry(machine_id)
+        task_to_await: asyncio.Task[list[dict[str, Any]]] | None = None
+        async with entry.lock:
+            if entry.task is not None and not entry.task.done():
+                entry.engine.stop_engine()
+                entry.task.cancel()
+                task_to_await = entry.task
+
+        if task_to_await is not None:
+            await asyncio.gather(task_to_await, return_exceptions=True)
+        await entry.engine.cleanup_async(wait_timeout=0.0)
+
         async with entry.lock:
             previous_state = entry.machine.current_status.value
+            previous_scenario = entry.engine.scenario.value
+            previous_profile = entry.machine.degradation_profile
+            next_profile = (
+                pick_degradation_profile(entry.sensor_generator._rng, exclude=previous_profile)
+                if (
+                    entry.auto_rotate_profile
+                    and rotate_profile_on_full_recovery
+                    and (resolve_degradation or repair_mechanical or repair_cooling)
+                )
+                else None
+            )
             entry.machine.approve_recovery(
                 notes=notes,
                 reset_tool_wear=reset_tool_wear,
                 authorized_by=authorized_by,
+                resolve_fault_conditions=resolve_degradation,
+                repair_mechanical=repair_mechanical,
+                repair_cooling=repair_cooling,
+                cool_temperatures=cool_temperatures,
+                next_degradation_profile=next_profile,
             )
-            entry.engine.controller.reset()
+            scenario_reset = False
+            if resolve_fault_scenario and entry.engine.scenario != SimulationScenario.NORMAL:
+                entry.engine.set_scenario(SimulationScenario.NORMAL)
+                scenario_reset = True
+            entry.engine.mark_recovery_reset()
+
+            reason_parts = [notes or "Authorized recovery approved"]
+            if scenario_reset:
+                reason_parts.append(f"fault scenario '{previous_scenario}' reset to 'normal'")
+            if reset_tool_wear:
+                reason_parts.append("tool wear reset to 0.0 min")
+            if resolve_degradation or repair_mechanical:
+                reason_parts.append("mechanical degradation repaired")
+            if resolve_degradation or repair_cooling:
+                reason_parts.append("cooling system restored")
             entry.engine.record_manual_control_event(
                 previous_state=previous_state,
                 new_state=entry.machine.current_status.value,
                 executed_action="RECOVERY_APPROVED",
                 recommended_action="Return machine to IDLE after maintenance",
-                reason=notes or "Authorized recovery approved",
+                reason="; ".join(reason_parts),
             )
+            return self._build_status_unlocked(entry)
+
+    async def set_degradation_rate(self, machine_id: str, rate: float) -> dict[str, Any]:
+        """Update synthetic degradation acceleration multiplier for demonstration speed."""
+        if not (0.2 <= float(rate) <= 20.0):
+            raise ValueError("degradation_rate_multiplier must be between 0.2 and 20.0.")
+        entry = self._get_entry(machine_id)
+        async with entry.lock:
+            entry.machine.degradation_rate_multiplier = round(float(rate), 2)
             return self._build_status_unlocked(entry)
 
     async def set_scenario(

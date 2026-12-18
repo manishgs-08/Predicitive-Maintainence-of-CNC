@@ -113,6 +113,7 @@ class SingleMachineSimulationEngine:
         self.control_history: list[dict[str, Any]] = []
         self._last_control_signature: tuple[Any, ...] | None = None
         self._control_event_seq = 0
+        self.recovery_tick_baseline: int | None = None
 
         # Bounded per-machine async SHAP scheduling state (at most 1 running + 1 pending).
         self._shap_task: asyncio.Task[None] | None = None
@@ -132,6 +133,13 @@ class SingleMachineSimulationEngine:
             if isinstance(scenario, SimulationScenario)
             else SimulationScenario(scenario)
         )
+
+    def mark_recovery_reset(self) -> None:
+        """Clear pending SHAP work, controller hysteresis, and mark post-recovery tick baseline."""
+        self.recovery_tick_baseline = self.machine.tick_count
+        self._pending_shap_job = None
+        self._last_control_signature = None
+        self.controller.reset()
 
     def _run_prediction_safe(
         self, readings: dict[str, Any]
@@ -419,7 +427,11 @@ class SingleMachineSimulationEngine:
 
     def step(self) -> dict[str, Any]:
         """Advance the single machine simulation by one synchronous tick."""
-        readings = self.sensor_generator.step(self.machine, scenario=self.scenario)
+        readings = self.sensor_generator.step(
+            self.machine,
+            scenario=self.scenario,
+            tick_interval_seconds=self.tick_interval_seconds,
+        )
         ai_result: dict[str, Any] | None = None
         control_decision: dict[str, Any] | None = None
         control_event: dict[str, Any] | None = None
@@ -492,7 +504,11 @@ class SingleMachineSimulationEngine:
 
     async def step_async(self) -> dict[str, Any]:
         """Advance one asynchronous tick; fast prediction + control never wait on SHAP."""
-        readings = self.sensor_generator.step(self.machine, scenario=self.scenario)
+        readings = self.sensor_generator.step(
+            self.machine,
+            scenario=self.scenario,
+            tick_interval_seconds=self.tick_interval_seconds,
+        )
         ai_result: dict[str, Any] | None = None
         control_decision: dict[str, Any] | None = None
         control_event: dict[str, Any] | None = None

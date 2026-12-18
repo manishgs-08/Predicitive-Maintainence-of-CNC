@@ -223,6 +223,17 @@ class MachineRepository:
         maintenance_required: bool = False,
         tool_wear: float = 0.0,
         speed_factor: float = 1.0,
+        mechanical_degradation: float = 0.0,
+        thermal_degradation: float = 0.0,
+        wear_acceleration_factor: float = 1.0,
+        operating_time_seconds: float = 0.0,
+        tick_count: int = 0,
+        degradation_profile: str = "balanced",
+        degradation_rate_multiplier: float = 1.0,
+        air_temperature: float = 300.0,
+        process_temperature: float = 300.0,
+        current_risk_level: str = "NORMAL",
+        failure_probability: float | None = None,
         last_maintenance_notes: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
@@ -234,8 +245,12 @@ class MachineRepository:
                     max_history, ai_enabled, control_enabled, shap_enabled,
                     critical_confirm_ticks, recovery_confirm_ticks, current_status,
                     emergency_lockout, maintenance_required, tool_wear, speed_factor,
+                    mechanical_degradation, thermal_degradation, wear_acceleration_factor,
+                    operating_time_seconds, tick_count, degradation_profile,
+                    degradation_rate_multiplier, air_temperature, process_temperature,
+                    current_risk_level, failure_probability,
                     last_maintenance_notes, is_archived, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 ON CONFLICT(machine_id) DO UPDATE SET
                     machine_name = excluded.machine_name,
                     machine_type = excluded.machine_type,
@@ -253,6 +268,17 @@ class MachineRepository:
                     maintenance_required = excluded.maintenance_required,
                     tool_wear = excluded.tool_wear,
                     speed_factor = excluded.speed_factor,
+                    mechanical_degradation = excluded.mechanical_degradation,
+                    thermal_degradation = excluded.thermal_degradation,
+                    wear_acceleration_factor = excluded.wear_acceleration_factor,
+                    operating_time_seconds = excluded.operating_time_seconds,
+                    tick_count = excluded.tick_count,
+                    degradation_profile = excluded.degradation_profile,
+                    degradation_rate_multiplier = excluded.degradation_rate_multiplier,
+                    air_temperature = excluded.air_temperature,
+                    process_temperature = excluded.process_temperature,
+                    current_risk_level = excluded.current_risk_level,
+                    failure_probability = excluded.failure_probability,
                     last_maintenance_notes = excluded.last_maintenance_notes,
                     is_archived = 0,
                     updated_at = excluded.updated_at
@@ -275,6 +301,17 @@ class MachineRepository:
                     1 if maintenance_required else 0,
                     float(tool_wear),
                     float(speed_factor),
+                    float(mechanical_degradation),
+                    float(thermal_degradation),
+                    float(wear_acceleration_factor),
+                    float(operating_time_seconds),
+                    int(tick_count),
+                    degradation_profile,
+                    float(degradation_rate_multiplier),
+                    float(air_temperature),
+                    float(process_temperature),
+                    current_risk_level,
+                    float(failure_probability) if failure_probability is not None else None,
                     last_maintenance_notes,
                     now,
                     now,
@@ -295,6 +332,17 @@ class MachineRepository:
         tool_wear: float,
         speed_factor: float,
         last_maintenance_notes: str | None,
+        mechanical_degradation: float = 0.0,
+        thermal_degradation: float = 0.0,
+        wear_acceleration_factor: float = 1.0,
+        operating_time_seconds: float = 0.0,
+        tick_count: int = 0,
+        degradation_profile: str = "balanced",
+        degradation_rate_multiplier: float = 1.0,
+        air_temperature: float = 300.0,
+        process_temperature: float = 300.0,
+        current_risk_level: str = "NORMAL",
+        failure_probability: float | None = None,
     ) -> None:
         now = utc_now_iso()
         with self.db.transaction() as conn:
@@ -303,7 +351,12 @@ class MachineRepository:
                 UPDATE machines
                 SET scenario = ?, current_status = ?, emergency_lockout = ?,
                     maintenance_required = ?, tool_wear = ?, speed_factor = ?,
-                    last_maintenance_notes = ?, updated_at = ?
+                    mechanical_degradation = ?, thermal_degradation = ?,
+                    wear_acceleration_factor = ?, operating_time_seconds = ?,
+                    tick_count = ?, degradation_profile = ?,
+                    degradation_rate_multiplier = ?, air_temperature = ?,
+                    process_temperature = ?, current_risk_level = ?,
+                    failure_probability = ?, last_maintenance_notes = ?, updated_at = ?
                 WHERE machine_id = ?
                 """,
                 (
@@ -313,6 +366,17 @@ class MachineRepository:
                     1 if maintenance_required else 0,
                     float(tool_wear),
                     float(speed_factor),
+                    float(mechanical_degradation),
+                    float(thermal_degradation),
+                    float(wear_acceleration_factor),
+                    float(operating_time_seconds),
+                    int(tick_count),
+                    degradation_profile,
+                    float(degradation_rate_multiplier),
+                    float(air_temperature),
+                    float(process_temperature),
+                    current_risk_level,
+                    float(failure_probability) if failure_probability is not None else None,
                     last_maintenance_notes,
                     now,
                     machine_id,
@@ -497,6 +561,9 @@ class MaintenanceRepository:
             return None
         row["tool_replaced"] = bool(row["tool_replaced"])
         row["tool_wear_reset"] = bool(row["tool_wear_reset"])
+        row["mechanical_repair"] = bool(row.get("mechanical_repair", 0))
+        row["cooling_serviced"] = bool(row.get("cooling_serviced", 0))
+        row["full_overhaul"] = bool(row.get("full_overhaul", 0))
         return row
 
     def find_open_by_incident_key(self, incident_key: str) -> dict[str, Any] | None:
@@ -715,6 +782,9 @@ class MaintenanceRepository:
         diagnosed_issue: str,
         maintenance_performed: str,
         tool_replaced: bool,
+        mechanical_repair: bool = False,
+        cooling_serviced: bool = False,
+        full_overhaul: bool = False,
         tool_wear_reset: bool = False,
         recovery_decision: str = "PENDING",
         recovery_notes: str | None = None,
@@ -728,9 +798,10 @@ class MaintenanceRepository:
                 INSERT INTO maintenance_records (
                     record_id, maintenance_request_id, machine_id, technician_id,
                     inspection_notes, diagnosed_issue, maintenance_performed,
-                    tool_replaced, tool_wear_reset, recovery_decision, recovery_notes,
+                    tool_replaced, tool_wear_reset, mechanical_repair,
+                    cooling_serviced, full_overhaul, recovery_decision, recovery_notes,
                     created_at, recovery_timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec_id,
@@ -742,6 +813,9 @@ class MaintenanceRepository:
                     maintenance_performed,
                     1 if tool_replaced else 0,
                     1 if tool_wear_reset else 0,
+                    1 if mechanical_repair else 0,
+                    1 if cooling_serviced else 0,
+                    1 if full_overhaul else 0,
                     recovery_decision,
                     recovery_notes,
                     now,

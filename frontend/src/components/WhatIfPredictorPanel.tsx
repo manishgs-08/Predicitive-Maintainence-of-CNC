@@ -212,6 +212,9 @@ export function WhatIfPredictorPanel() {
           <ShapExplanationCard
             explanation={result.explanation}
             status={result.explanation_status}
+            riskLevel={result.risk_level}
+            failureProbability={result.failure_probability}
+            recommendedAction={result.recommended_action}
             errorText={result.explanation_error}
           />
         </>

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AlertCircle, CheckCircle2, Cpu, Lock, LogIn } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Cpu, Eye, EyeOff, Lock, LogIn } from 'lucide-react';
 import { fetchHealth } from '../api/endpoints';
 import { roleToHomePath, useAuth } from '../context/AuthContext';
 import type { HealthResponse } from '../types/api';
@@ -11,6 +11,7 @@ export function LoginPage() {
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -113,16 +114,27 @@ export function LoginPage() {
             <label className="form-label" htmlFor="login-password">
               Password
             </label>
-            <input
-              id="login-password"
-              className="input"
-              type="password"
-              autoComplete="current-password"
-              placeholder="Enter account password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
+            <div className="input-password-wrap">
+              <input
+                id="login-password"
+                className="input"
+                style={{ paddingRight: '38px' }}
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
+                placeholder="Enter account password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              <button
+                type="button"
+                className="input-password-toggle"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
           </div>
 
           {(error || authError) && (
@@ -150,11 +162,12 @@ export function LoginPage() {
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
             <Lock size={13} />
-            Server-Verified Role Routing
+            AI Predictive Maintenance &amp; Closed-Loop Digital Twin
           </div>
           <span>
-            Your dashboard portal (<code>WORKER</code>, <code>MANAGER</code>, or{' '}
-            <code>TECHNICIAN</code>) is assigned strictly from your authenticated backend session.
+            Simulates CNC machining, monitors health via XGBoost + TreeSHAP, enforces safety
+            lockouts, and guides maintenance recovery by role (<code>WORKER</code>,{' '}
+            <code>MANAGER</code>, <code>TECHNICIAN</code>).
           </span>
           <span>
             Demo accounts (when bootstrapped): <code>manager1</code>, <code>worker1</code>,{' '}

@@ -145,3 +145,48 @@ class TestNotificationsAndCrossPortalSync(unittest.TestCase):
             self.assertFalse(client.get("/api/v1/notifications", headers=mgr_h).json()[0]["is_acknowledged"])
             self.assertFalse(client.get("/api/v1/notifications", headers=tech_h).json()[0]["is_acknowledged"])
             self.assertTrue(client.get("/api/v1/machines/CNC-SYNC", headers=mgr_h).json()["emergency_lockout"])
+
+    def test_assignment_update_broadcasts_realtime_ws_event(self) -> None:
+        app = create_app(warm_up_ml=False, broadcast_interval_seconds=0.05, db_path=":memory:", bootstrap_demo=False)
+        with TestClient(app) as client:
+            bootstrap_demo_users(app.state.db_manager, passwords_by_role=_PASSWORDS)
+            mgr = client.post("/api/v1/auth/login", json={"username": "manager1", "password": _PASSWORDS["MANAGER"]}).json()
+            w1 = client.post("/api/v1/auth/login", json={"username": "worker1", "password": _PASSWORDS["WORKER"]}).json()
+            mgr_h = {"Authorization": f"Bearer {mgr['access_token']}"}
+            client.post("/api/v1/machines", json={"machine_id": "CNC-ASGN", "machine_type": "M", "ai_enabled": False}, headers=mgr_h)
+
+            with client.websocket_connect(f"/ws/machines?token={w1['access_token']}") as ws_w1:
+                init_snap = ws_w1.receive_json()
+                self.assertEqual(init_snap["data"]["machines"], [])
+
+                res = client.post(
+                    "/api/v1/assignments",
+                    json={"machine_id": "CNC-ASGN", "worker_id": w1["user"]["user_id"]},
+                    headers=mgr_h,
+                )
+                self.assertEqual(res.status_code, 201)
+                ev = ws_w1.receive_json()
+                self.assertEqual(ev["event"], "assignment_updated")
+                self.assertEqual(ev["machine_id"], "CNC-ASGN")
+
+    def test_manual_emergency_stop_does_not_create_duplicate_ai_incident_or_alert(self) -> None:
+        app = create_app(warm_up_ml=False, broadcast_interval_seconds=0.02, db_path=":memory:", bootstrap_demo=False)
+        with TestClient(app) as client:
+            bootstrap_demo_users(app.state.db_manager, passwords_by_role=_PASSWORDS)
+            mgr = client.post("/api/v1/auth/login", json={"username": "manager1", "password": _PASSWORDS["MANAGER"]}).json()
+            mgr_h = {"Authorization": f"Bearer {mgr['access_token']}"}
+            client.post("/api/v1/machines", json={"machine_id": "CNC-DUP", "machine_type": "M", "ai_enabled": False}, headers=mgr_h)
+            client.post("/api/v1/machines/CNC-DUP/start", headers=mgr_h)
+            emg = client.post("/api/v1/machines/CNC-DUP/stop", json={"emergency": True, "stop_task": True, "reason": "Drill"}, headers=mgr_h)
+            self.assertEqual(emg.status_code, 200)
+
+            # Give broadcaster several cycles to ensure no duplicate AI request/alert is created
+            async def _wait_poll():
+                await asyncio.sleep(0.12)
+
+            client.portal.call(_wait_poll)
+            reqs = client.get("/api/v1/maintenance/requests?machine_id=CNC-DUP", headers=mgr_h).json()
+            crit_notifs = client.get("/api/v1/notifications?severity=CRITICAL&machine_id=CNC-DUP", headers=mgr_h).json()
+            self.assertEqual(len(reqs), 1)
+            self.assertEqual(reqs[0]["issue_category"], "MANUAL_EMERGENCY_STOP")
+            self.assertEqual(len(crit_notifs), 1)

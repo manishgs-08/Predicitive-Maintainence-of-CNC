@@ -51,10 +51,42 @@ DEMO_ACCOUNT_DEFINITIONS = (
 )
 
 
+_MACHINE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("mechanical_degradation", "REAL NOT NULL DEFAULT 0.0"),
+    ("thermal_degradation", "REAL NOT NULL DEFAULT 0.0"),
+    ("wear_acceleration_factor", "REAL NOT NULL DEFAULT 1.0"),
+    ("operating_time_seconds", "REAL NOT NULL DEFAULT 0.0"),
+    ("tick_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("degradation_profile", "TEXT NOT NULL DEFAULT 'balanced'"),
+    ("degradation_rate_multiplier", "REAL NOT NULL DEFAULT 1.0"),
+    ("air_temperature", "REAL NOT NULL DEFAULT 300.0"),
+    ("process_temperature", "REAL NOT NULL DEFAULT 300.0"),
+    ("current_risk_level", "TEXT NOT NULL DEFAULT 'NORMAL'"),
+    ("failure_probability", "REAL"),
+)
+
+_MAINTENANCE_RECORD_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("mechanical_repair", "INTEGER NOT NULL DEFAULT 0"),
+    ("cooling_serviced", "INTEGER NOT NULL DEFAULT 0"),
+    ("full_overhaul", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _ensure_columns(conn: Any, table_name: str, columns: tuple[tuple[str, str], ...]) -> None:
+    existing = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+    for col_name, col_def in columns:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+
+
 def initialize_database(db: DatabaseManager) -> None:
-    """Create all SQLite tables and indexes idempotently."""
+    """Create all SQLite tables/indexes and apply additive compatibility migrations idempotently."""
     with db._lock:
-        db.get_connection().executescript(SCHEMA_SQL)
+        conn = db.get_connection()
+        conn.executescript(SCHEMA_SQL)
+        _ensure_columns(conn, "machines", _MACHINE_MIGRATION_COLUMNS)
+        _ensure_columns(conn, "maintenance_records", _MAINTENANCE_RECORD_MIGRATION_COLUMNS)
+        conn.commit()
 
 
 def bootstrap_demo_users(

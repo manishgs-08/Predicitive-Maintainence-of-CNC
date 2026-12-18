@@ -25,6 +25,7 @@ import {
   formatRelativeTime,
   formatTimestamp,
   getWorkerInstruction,
+  kelvinToCelsius,
   normalizeReadings,
 } from '../utils/formatters';
 
@@ -186,6 +187,7 @@ export function WorkerDashboard() {
             <div className="grid-2">
               {machines.map((machine) => {
                 const readings = normalizeReadings(machine.latest_sensor_readings);
+                const procC = kelvinToCelsius(readings.processTempK);
                 const instruction = getWorkerInstruction(machine);
                 const assign = assignments.find((a) => a.machine_id === machine.machine_id);
                 const canStart =
@@ -193,8 +195,7 @@ export function WorkerDashboard() {
                   (machine.current_status === 'IDLE' || machine.current_status === 'STOPPED');
                 const canStop =
                   machine.current_status === 'RUNNING' ||
-                  machine.current_status === 'SLOWED' ||
-                  machine.current_status === 'IDLE';
+                  machine.current_status === 'SLOWED';
                 const canEmergency =
                   !machine.emergency_lockout &&
                   machine.current_status !== 'STOPPED' &&
@@ -260,6 +261,7 @@ export function WorkerDashboard() {
                         <span className="sensor-label">Process Temp</span>
                         <span className="sensor-value mono">
                           {formatNumber(readings.processTempK, 1)} K
+                          {procC !== null ? ` (${procC.toFixed(0)} °C)` : ''}
                         </span>
                       </div>
                       <div className="sensor-tile">
@@ -281,38 +283,48 @@ export function WorkerDashboard() {
                     </div>
 
                     <div className="row-actions">
-                      <button
-                        type="button"
-                        className="btn btn-success btn-sm"
-                        disabled={!canStart || isBusy}
-                        onClick={() => void handleStart(machine)}
-                        title={
-                          machine.emergency_lockout
-                            ? 'Blocked by emergency lockout until technician recovery'
-                            : 'Start machine'
-                        }
-                      >
-                        <Play size={14} />
-                        Start
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={!canStop || isBusy}
-                        onClick={() => void handleNormalStop(machine)}
-                      >
-                        <Square size={14} />
-                        Stop
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        disabled={!canEmergency || isBusy}
-                        onClick={() => setEmergencyTarget(machine)}
-                      >
-                        <OctagonAlert size={14} />
-                        Emergency Stop
-                      </button>
+                      {canStart && (
+                        <button
+                          type="button"
+                          className="btn btn-success"
+                          disabled={isBusy}
+                          onClick={() => void handleStart(machine)}
+                          title="Start CNC simulation & live health monitoring"
+                        >
+                          <Play size={15} />
+                          {isBusy ? 'Starting...' : 'Start Machine'}
+                        </button>
+                      )}
+                      {canStop && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={isBusy}
+                          onClick={() => void handleNormalStop(machine)}
+                          title="Pause operation safely without emergency lockout"
+                        >
+                          <Square size={14} />
+                          {isBusy ? 'Stopping...' : 'Stop Machine'}
+                        </button>
+                      )}
+                      {!canStart && !canStop && (
+                        <span className="card-subtitle" style={{ fontWeight: 600 }}>
+                          {machine.emergency_lockout
+                            ? 'Locked: Technician clearance required before restart.'
+                            : 'Operation locked during maintenance.'}
+                        </span>
+                      )}
+                      {canEmergency && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={isBusy}
+                          onClick={() => setEmergencyTarget(machine)}
+                        >
+                          <OctagonAlert size={14} />
+                          Emergency Stop
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-warning btn-sm"

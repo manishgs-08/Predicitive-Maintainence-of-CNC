@@ -98,13 +98,25 @@ def _restore_persisted_machines(
                 shap_enabled=bool(row["shap_enabled"]),
                 critical_confirm_ticks=int(row["critical_confirm_ticks"]),
                 recovery_confirm_ticks=int(row["recovery_confirm_ticks"]),
+                degradation_profile=str(row.get("degradation_profile") or "balanced"),
+                degradation_rate_multiplier=float(row.get("degradation_rate_multiplier") or 1.0),
             )
             machine = manager.get_machine(mid)
             machine.tool_wear = float(row.get("tool_wear") or 0.0)
+            machine.mechanical_degradation = round(max(0.0, min(1.0, float(row.get("mechanical_degradation") or 0.0))), 4)
+            machine.thermal_degradation = round(max(0.0, min(1.0, float(row.get("thermal_degradation") or 0.0))), 4)
+            machine.wear_acceleration_factor = round(max(1.0, min(3.0, float(row.get("wear_acceleration_factor") or 1.0))), 4)
+            machine.operating_time_seconds = round(max(0.0, float(row.get("operating_time_seconds") or 0.0)), 2)
+            machine.tick_count = int(row.get("tick_count") or 0)
+            machine.air_temperature = float(row.get("air_temperature") or 300.0)
+            machine.process_temperature = float(row.get("process_temperature") or 300.0)
             machine.last_maintenance_notes = row.get("last_maintenance_notes")
             persisted_status = str(row.get("current_status", "IDLE")).upper()
             persisted_lockout = bool(row.get("emergency_lockout", False))
             persisted_maint_req = bool(row.get("maintenance_required", False))
+            persisted_risk = str(row.get("current_risk_level") or "NORMAL")
+            if row.get("failure_probability") is not None:
+                machine.current_failure_probability = float(row["failure_probability"])
 
             # Conservative safety check: if any open CRITICAL AI request exists, preserve lockout/blocked state
             open_critical = any(
@@ -125,11 +137,13 @@ def _restore_persisted_machines(
             elif persisted_status == "MAINTENANCE":
                 machine.current_status = MachineState.MAINTENANCE
                 machine.maintenance_required = True
+                machine.current_risk_level = persisted_risk
                 machine.current_control_action = "MAINTENANCE"
             else:
                 # Never auto-restart RUNNING/SLOWED machines after backend restart
                 machine.current_status = MachineState.IDLE
                 machine.maintenance_required = persisted_maint_req
+                machine.current_risk_level = persisted_risk
                 machine.current_control_action = "IDLE"
                 if persisted_status in ("RUNNING", "SLOWED"):
                     machines_repo.sync_runtime_state(
@@ -141,6 +155,17 @@ def _restore_persisted_machines(
                         tool_wear=machine.tool_wear,
                         speed_factor=1.0,
                         last_maintenance_notes=machine.last_maintenance_notes,
+                        mechanical_degradation=machine.mechanical_degradation,
+                        thermal_degradation=machine.thermal_degradation,
+                        wear_acceleration_factor=machine.wear_acceleration_factor,
+                        operating_time_seconds=machine.operating_time_seconds,
+                        tick_count=machine.tick_count,
+                        degradation_profile=machine.degradation_profile,
+                        degradation_rate_multiplier=machine.degradation_rate_multiplier,
+                        air_temperature=machine.air_temperature,
+                        process_temperature=machine.process_temperature,
+                        current_risk_level=machine.current_risk_level,
+                        failure_probability=machine.current_failure_probability,
                     )
 
             audit_service.record(
@@ -315,6 +340,15 @@ def create_app(
                 await asyncio.gather(warmup_task, return_exceptions=True)
             await ws_manager.shutdown()
             await manager.shutdown()
+            for mid in manager.list_machine_ids():
+                try:
+                    entry = manager._get_entry(mid)
+                    event_service.sync_machine_snapshot_to_db(
+                        manager.get_machine_status(mid),
+                        entry.engine.scenario.value,
+                    )
+                except Exception:
+                    logger.exception("Failed flushing machine '%s' on shutdown", mid)
             db_mgr.close()
 
     application = FastAPI(

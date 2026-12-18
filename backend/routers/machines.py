@@ -118,7 +118,7 @@ async def register_machine(
         if payload.shap_enabled:
             request.app.state.explainer_warmed = True
 
-    manager.register_machine(
+    reg_status = manager.register_machine(
         machine_id=payload.machine_id,
         machine_name=payload.machine_name or payload.machine_id,
         machine_type=payload.machine_type,
@@ -131,6 +131,8 @@ async def register_machine(
         shap_enabled=payload.shap_enabled,
         critical_confirm_ticks=payload.critical_confirm_ticks,
         recovery_confirm_ticks=payload.recovery_confirm_ticks,
+        degradation_profile=payload.degradation_profile,
+        degradation_rate_multiplier=payload.degradation_rate_multiplier,
     )
     machines_repo.upsert_machine(
         machine_id=payload.machine_id,
@@ -145,6 +147,8 @@ async def register_machine(
         shap_enabled=payload.shap_enabled,
         critical_confirm_ticks=payload.critical_confirm_ticks,
         recovery_confirm_ticks=payload.recovery_confirm_ticks,
+        degradation_profile=str(reg_status.get("degradation_profile", "balanced")),
+        degradation_rate_multiplier=float(reg_status.get("degradation_rate_multiplier", 1.0)),
     )
     resp = build_machine_response(manager, payload.machine_id)
     audit_service.record(
@@ -600,6 +604,8 @@ async def approve_recovery(
         request_id=req.request_id,
         notes=req.notes,
         reset_tool_wear=req.reset_tool_wear,
+        resolve_fault_scenario=req.resolve_fault_scenario,
+        allow_unresolved_override=req.allow_unresolved_override,
         confirm_recovery=req.confirm_recovery,
         build_machine_fn=build_machine_response,
     )
@@ -634,15 +640,27 @@ async def change_scenario(
             detail="Cannot change simulation scenario while machine is under emergency lockout.",
         )
     previous_scenario = entry.engine.scenario.value
+    previous_rate = entry.machine.degradation_rate_multiplier
     await manager.set_scenario(machine_id, payload.scenario)
+    if payload.degradation_rate_multiplier is not None:
+        await manager.set_degradation_rate(machine_id, payload.degradation_rate_multiplier)
     async with entry.lock:
-        entry.engine.record_manual_control_event(
-            previous_state=entry.machine.current_status.value,
-            new_state=entry.machine.current_status.value,
-            executed_action="SCENARIO_CHANGED",
-            recommended_action=f"Switch simulation scenario to {payload.scenario.value}",
-            reason=f"Scenario changed from '{previous_scenario}' to '{payload.scenario.value}' by {current_user['username']}",
-        )
+        if previous_scenario != payload.scenario.value:
+            entry.engine.record_manual_control_event(
+                previous_state=entry.machine.current_status.value,
+                new_state=entry.machine.current_status.value,
+                executed_action="SCENARIO_CHANGED",
+                recommended_action=f"Switch simulation scenario to {payload.scenario.value}",
+                reason=f"Scenario changed from '{previous_scenario}' to '{payload.scenario.value}' by {current_user['username']}",
+            )
+        elif payload.degradation_rate_multiplier is not None and payload.degradation_rate_multiplier != previous_rate:
+            entry.engine.record_manual_control_event(
+                previous_state=entry.machine.current_status.value,
+                new_state=entry.machine.current_status.value,
+                executed_action="DEGRADATION_RATE_CHANGED",
+                recommended_action=f"Set synthetic degradation acceleration to {payload.degradation_rate_multiplier}x",
+                reason=f"Degradation acceleration changed from {previous_rate}x to {payload.degradation_rate_multiplier}x by {current_user['username']}",
+            )
     resp = build_machine_response(manager, machine_id)
     _sync_db_machine(event_service, manager, machine_id, resp.scenario)
     audit_service.record(

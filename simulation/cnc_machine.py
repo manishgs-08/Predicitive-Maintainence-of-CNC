@@ -19,6 +19,7 @@ class MachineState(str, Enum):
 
 
 VALID_MACHINE_TYPES = ("L", "M", "H")
+VALID_DEGRADATION_PROFILES = ("balanced", "mechanical", "thermal", "tool_wear")
 
 ALLOWED_TRANSITIONS: dict[MachineState, set[MachineState]] = {
     MachineState.IDLE: {
@@ -81,6 +82,12 @@ class CNCMachine:
     latest_explanation: dict[str, Any] | None = None
     last_prediction_error: str | None = None
     last_explanation_error: str | None = None
+    mechanical_degradation: float = 0.0
+    thermal_degradation: float = 0.0
+    wear_acceleration_factor: float = 1.0
+    operating_time_seconds: float = 0.0
+    degradation_profile: str = "balanced"
+    degradation_rate_multiplier: float = 1.0
 
     def __post_init__(self) -> None:
         if not self.machine_id or not self.machine_id.strip():
@@ -100,6 +107,21 @@ class CNCMachine:
 
         if not (0.1 <= self.speed_factor <= 1.0):
             raise ValueError("speed_factor must be between 0.1 and 1.0.")
+
+        clean_profile = self.degradation_profile.strip().lower()
+        if clean_profile not in VALID_DEGRADATION_PROFILES:
+            raise ValueError(
+                f"Invalid degradation_profile '{self.degradation_profile}'. "
+                f"Must be one of {VALID_DEGRADATION_PROFILES}."
+            )
+        self.degradation_profile = clean_profile
+        self.mechanical_degradation = round(max(0.0, min(1.0, float(self.mechanical_degradation))), 4)
+        self.thermal_degradation = round(max(0.0, min(1.0, float(self.thermal_degradation))), 4)
+        self.wear_acceleration_factor = round(max(1.0, min(3.0, float(self.wear_acceleration_factor))), 4)
+        self.operating_time_seconds = round(max(0.0, float(self.operating_time_seconds)), 2)
+        if not (0.2 <= float(self.degradation_rate_multiplier) <= 20.0):
+            raise ValueError("degradation_rate_multiplier must be between 0.2 and 20.0.")
+        self.degradation_rate_multiplier = round(float(self.degradation_rate_multiplier), 2)
 
     def _validate_transition(self, target_state: MachineState) -> None:
         allowed = ALLOWED_TRANSITIONS.get(self.current_status, set())
@@ -184,8 +206,13 @@ class CNCMachine:
         notes: str | None = None,
         reset_tool_wear: bool = False,
         authorized_by: str | None = None,
+        resolve_fault_conditions: bool = True,
+        repair_mechanical: bool = False,
+        repair_cooling: bool = False,
+        cool_temperatures: bool | None = None,
+        next_degradation_profile: str | None = None,
     ) -> MachineState:
-        """Clear emergency lockout/maintenance flag and return machine to IDLE."""
+        """Clear emergency lockout/maintenance flag, apply targeted repairs, and return to IDLE."""
         if self.current_status not in (MachineState.MAINTENANCE, MachineState.STOPPED):
             raise InvalidStateTransitionError(
                 f"Machine '{self.machine_id}' cannot approve recovery from "
@@ -195,8 +222,42 @@ class CNCMachine:
         self.emergency_lockout = False
         self.maintenance_required = False
         self.ai_slowed = False
+        self.speed_factor = 1.0
+        self.rotational_speed = 0.0
+        self.torque = 0.0
         if reset_tool_wear:
             self.tool_wear = 0.0
+        if resolve_fault_conditions or repair_mechanical:
+            self.mechanical_degradation = 0.0
+        if resolve_fault_conditions or repair_cooling:
+            self.thermal_degradation = 0.0
+        should_cool = (
+            bool(cool_temperatures)
+            if cool_temperatures is not None
+            else (resolve_fault_conditions or repair_cooling)
+        )
+        if should_cool:
+            # Return residual thermal state to normal idle baseline after cooling service or stress scenario reset.
+            self.air_temperature = 300.0
+            self.process_temperature = 300.0
+
+        self.wear_acceleration_factor = round(
+            1.0 + 0.45 * self.mechanical_degradation + 0.20 * self.thermal_degradation,
+            4,
+        )
+        if next_degradation_profile is not None:
+            clean_next = next_degradation_profile.strip().lower()
+            if clean_next in VALID_DEGRADATION_PROFILES:
+                self.degradation_profile = clean_next
+
+        # Clear stale pre-recovery prediction and risk metadata so IDLE awaits fresh telemetry.
+        self.current_failure_probability = 0.0
+        self.current_risk_level = "NORMAL"
+        self.latest_prediction = None
+        self.latest_explanation = None
+        self.last_prediction_error = None
+        self.last_explanation_error = None
+
         if notes is not None:
             self.last_maintenance_notes = (
                 f"[{authorized_by}] {notes}" if authorized_by else notes
@@ -305,4 +366,10 @@ class CNCMachine:
             "latest_explanation": dict(self.latest_explanation) if self.latest_explanation else None,
             "last_prediction_error": self.last_prediction_error,
             "last_explanation_error": self.last_explanation_error,
+            "mechanical_degradation": self.mechanical_degradation,
+            "thermal_degradation": self.thermal_degradation,
+            "wear_acceleration_factor": self.wear_acceleration_factor,
+            "operating_time_seconds": self.operating_time_seconds,
+            "degradation_profile": self.degradation_profile,
+            "degradation_rate_multiplier": self.degradation_rate_multiplier,
         }

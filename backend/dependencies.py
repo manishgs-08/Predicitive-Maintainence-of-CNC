@@ -8,6 +8,7 @@ from fastapi import Request
 
 from backend.schemas import (
     ControlEventModel,
+    DegradationStateModel,
     FleetSummaryResponse,
     MachineExplanationResponse,
     MachinePredictionResponse,
@@ -85,6 +86,12 @@ def _resolve_recommended_action(
         return (
             "Emergency lockout active; perform maintenance inspection and recovery approval"
         )
+    if (
+        latest_control_event
+        and latest_control_event.get("executed_action") == "RECOVERY_APPROVED"
+        and failure_probability is None
+    ):
+        return "Recovery approved; manually start machine when ready"
     if latest_control_event and latest_control_event.get("recommended_action"):
         return str(latest_control_event["recommended_action"])
     if risk_level == "UNKNOWN":
@@ -97,6 +104,23 @@ def _resolve_recommended_action(
     return "Awaiting simulation tick"
 
 
+def _effective_latest_prediction_record(entry: Any) -> dict[str, Any] | None:
+    """Return latest prediction record only if it belongs to the active post-recovery cycle."""
+    pred_hist = entry.engine.prediction_history
+    if not pred_hist:
+        return None
+    latest = pred_hist[-1]
+    baseline = getattr(entry.engine, "recovery_tick_baseline", None)
+    if (
+        baseline is not None
+        and entry.machine.latest_prediction is None
+        and entry.machine.last_prediction_error is None
+        and int(latest["tick_count"]) <= baseline
+    ):
+        return None
+    return latest
+
+
 def build_machine_response(
     manager: MachineManager,
     machine_id: str,
@@ -105,7 +129,7 @@ def build_machine_response(
     status = manager.get_machine_status(machine_id)
     entry = manager._get_entry(machine_id)
     pred_hist = entry.engine.prediction_history
-    latest_pred_rec = pred_hist[-1] if pred_hist else None
+    latest_pred_rec = _effective_latest_prediction_record(entry)
     latest_ctrl_event = status.get("latest_control_event")
 
     tick_count = int(status["tick_count"])
@@ -131,11 +155,15 @@ def build_machine_response(
             else "disabled"
         )
 
+    baseline = getattr(entry.engine, "recovery_tick_baseline", None)
     latest_expl_tick: int | None = None
-    for rec in reversed(pred_hist):
-        if rec.get("explanation") is not None:
-            latest_expl_tick = int(rec["tick_count"])
-            break
+    if latest_pred_rec is not None:
+        for rec in reversed(pred_hist):
+            if baseline is not None and int(rec["tick_count"]) <= baseline:
+                break
+            if rec.get("explanation") is not None:
+                latest_expl_tick = int(rec["tick_count"])
+                break
 
     raw_prob = (
         to_json_safe(status.get("current_failure_probability"))
@@ -189,6 +217,14 @@ def build_machine_response(
         last_prediction_error=status.get("last_prediction_error"),
         last_explanation_error=status.get("last_explanation_error"),
         control_history_count=int(status.get("control_history_count", 0)),
+        degradation_state=DegradationStateModel(
+            mechanical_degradation=float(status.get("mechanical_degradation", 0.0)),
+            thermal_degradation=float(status.get("thermal_degradation", 0.0)),
+            wear_acceleration_factor=float(status.get("wear_acceleration_factor", 1.0)),
+            operating_time_seconds=float(status.get("operating_time_seconds", 0.0)),
+            degradation_profile=str(status.get("degradation_profile", "balanced")),
+            degradation_rate_multiplier=float(status.get("degradation_rate_multiplier", 1.0)),
+        ),
     )
 
 
@@ -199,7 +235,7 @@ def build_prediction_response(
     """Serialize the latest prediction for a registered machine with freshness checks."""
     machine_resp = build_machine_response(manager, machine_id)
     entry = manager._get_entry(machine_id)
-    latest_rec = entry.engine.prediction_history[-1] if entry.engine.prediction_history else None
+    latest_rec = _effective_latest_prediction_record(entry)
 
     pred_payload = None
     if latest_rec and isinstance(latest_rec.get("prediction"), dict):
@@ -234,7 +270,7 @@ def build_explanation_response(
     """Return latest SHAP explanation strictly tied to the latest prediction tick."""
     entry = manager._get_entry(machine_id)
     machine_resp = build_machine_response(manager, machine_id)
-    latest_rec = entry.engine.prediction_history[-1] if entry.engine.prediction_history else None
+    latest_rec = _effective_latest_prediction_record(entry)
 
     if latest_rec is None:
         return MachineExplanationResponse(

@@ -62,6 +62,33 @@ class WebSocketManager:
     def client_count(self) -> int:
         return len(self._clients)
 
+    def sync_observed_snapshot(self, machine_id: str, data: dict[str, Any]) -> None:
+        """Align _last_observed after manual REST actions without masking unprocessed AI risk transitions."""
+        cur_status = data.get("current_status")
+        if hasattr(cur_status, "value"):
+            cur_status = cur_status.value
+        cur_risk = str(data.get("risk_level", "NORMAL"))
+        cur_lockout = bool(data.get("emergency_lockout", False))
+        existing_prev = self._last_observed.get(machine_id)
+        # Preserve prior risk level unless lockout/recovery cleared it, so _poll_and_emit_deltas
+        # never misses a pending NORMAL -> WARNING/CRITICAL transition when user pauses quickly.
+        preserved_risk = (
+            cur_risk
+            if (cur_lockout or cur_risk == "NORMAL")
+            else (existing_prev[2] if existing_prev is not None else "NORMAL")
+        )
+        self._last_observed[machine_id] = (
+            int(data.get("tick_count", 0)),
+            str(cur_status or "IDLE"),
+            preserved_risk,
+            cur_lockout,
+            data.get("latest_prediction_tick"),
+            data.get("latest_explanation_tick"),
+            str(data.get("shap_explanation_status", "unavailable")),
+            data.get("last_error"),
+            str(data.get("scenario", "normal")),
+        )
+
     def start(self) -> None:
         """Start the shared bounded snapshot broadcaster loop."""
         if self._broadcaster_task is not None and not self._broadcaster_task.done():
@@ -372,7 +399,6 @@ class WebSocketManager:
                 _prev_scen,
             ) = prev
 
-            # Persist autonomous AI / simulation transitions & generate notifications regardless of connected WS clients
             if ev_svc is not None and (
                 (resp.emergency_lockout and not prev_lockout)
                 or (resp.current_status.value == "SLOWED" and prev_status != "SLOWED" and resp.ai_slowed)
@@ -385,6 +411,13 @@ class WebSocketManager:
                     prev_risk=prev_risk,
                     prev_lockout=prev_lockout,
                     prev_err=prev_err,
+                )
+            elif ev_svc is not None and resp.tick_count != prev_tick:
+                # Durably sync active degradation, tool wear & operating time on every tick boundary
+                # so unexpected process termination never wipes long NORMAL runs.
+                ev_svc.sync_machine_snapshot_to_db(
+                    self._machine_manager.get_machine_status(mid),
+                    resp.scenario,
                 )
 
             if not self._clients:

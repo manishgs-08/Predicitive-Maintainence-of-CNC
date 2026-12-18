@@ -68,6 +68,16 @@ export interface PredictionPayload {
   status: string;
 }
 
+export interface DegradationState {
+  mechanical_degradation: number;
+  thermal_degradation: number;
+  wear_acceleration_factor: number;
+  operating_time_seconds: number;
+  degradation_profile: string;
+  degradation_rate_multiplier: number;
+  synthetic_notice: string;
+}
+
 export interface MachineResponse {
   machine_id: string;
   machine_name: string;
@@ -97,6 +107,7 @@ export interface MachineResponse {
   last_prediction_error: string | null;
   last_explanation_error: string | null;
   control_history_count: number;
+  degradation_state?: DegradationState | null;
   prototype_notice: string;
 }
 
@@ -340,6 +351,8 @@ export interface MachineRegisterRequest {
   shap_enabled: boolean;
   critical_confirm_ticks: number;
   recovery_confirm_ticks: number;
+  degradation_profile?: 'auto' | 'balanced' | 'mechanical' | 'thermal' | 'tool_wear';
+  degradation_rate_multiplier?: number;
 }
 
 export interface MaintenanceRequest {
@@ -387,6 +400,9 @@ export interface MaintenanceRecord {
   maintenance_performed: string;
   tool_replaced: boolean;
   tool_wear_reset: boolean;
+  mechanical_repair?: boolean;
+  cooling_serviced?: boolean;
+  full_overhaul?: boolean;
   recovery_decision: string;
   recovery_notes: string | null;
   created_at: string;
@@ -398,13 +414,18 @@ export interface MaintenanceRecordCreate {
   diagnosed_issue: string;
   maintenance_performed: string;
   tool_replaced: boolean;
+  mechanical_repair?: boolean;
+  cooling_serviced?: boolean;
+  full_overhaul?: boolean;
   awaiting_recovery: boolean;
 }
 
 export interface RecoverMachineRequest {
   request_id?: string | null;
   notes?: string | null;
-  reset_tool_wear: boolean;
+  reset_tool_wear?: boolean;
+  resolve_fault_scenario?: boolean;
+  allow_unresolved_override?: boolean;
   confirm_recovery: boolean;
 }
 

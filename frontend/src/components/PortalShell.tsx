@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useFleet } from '../context/FleetContext';
-import { formatTimestamp } from '../utils/formatters';
+import { formatRelativeTime, formatTimestamp } from '../utils/formatters';
 import { WsStatusBadge } from './Badges';
 
 export interface NavSection {
@@ -45,6 +45,7 @@ export function PortalShell({
   const {
     wsState,
     wsDetail,
+    lastSyncedAt,
     reconcileError,
     reconcileAll,
     notifications,
@@ -159,6 +160,11 @@ export function PortalShell({
 
           <div className="topbar-right">
             <WsStatusBadge state={wsState} />
+            {lastSyncedAt && (
+              <span className="card-subtitle" title={formatTimestamp(lastSyncedAt)}>
+                Synced {formatRelativeTime(lastSyncedAt)}
+              </span>
+            )}
             <button
               type="button"
               className="btn btn-secondary btn-sm"

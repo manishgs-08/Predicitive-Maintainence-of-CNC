@@ -462,6 +462,9 @@ class MaintenanceService:
         diagnosed_issue: str,
         maintenance_performed: str,
         tool_replaced: bool,
+        mechanical_repair: bool = False,
+        cooling_serviced: bool = False,
+        full_overhaul: bool = False,
         awaiting_recovery: bool = True,
     ) -> dict[str, Any]:
         require_roles(actor, UserRole.TECHNICIAN, UserRole.MANAGER)
@@ -482,7 +485,10 @@ class MaintenanceService:
             inspection_notes=inspection_notes.strip(),
             diagnosed_issue=diagnosed_issue.strip(),
             maintenance_performed=maintenance_performed.strip(),
-            tool_replaced=tool_replaced,
+            tool_replaced=tool_replaced or full_overhaul,
+            mechanical_repair=mechanical_repair or full_overhaul,
+            cooling_serviced=cooling_serviced or full_overhaul,
+            full_overhaul=full_overhaul,
             recovery_decision="PENDING",
         )
         next_status = (
@@ -556,6 +562,17 @@ class MaintenanceService:
             operation_result="SUCCESS",
             metadata={"request_id": request_id},
         )
+        ev_svc = self._get_event_service()
+        if ev_svc is not None:
+            await ev_svc.publish_event(
+                event_type="maintenance_progress",
+                machine_id=req["machine_id"],
+                severity=NotificationSeverity.SUCCESS.value,
+                action_source=actor["role"],
+                acting_user=actor,
+                maintenance_request_id=request_id,
+                data={"request": updated},
+            )
         return updated
 
     async def approve_recovery(
@@ -565,7 +582,9 @@ class MaintenanceService:
         machine_id: str,
         request_id: str | None,
         notes: str | None,
-        reset_tool_wear: bool,
+        reset_tool_wear: bool | None,
+        resolve_fault_scenario: bool = True,
+        allow_unresolved_override: bool = False,
         confirm_recovery: bool,
         build_machine_fn: Any,
     ) -> dict[str, Any]:
@@ -639,11 +658,78 @@ class MaintenanceService:
         # 4) Execute authorized recovery on shared MachineManager (authenticated technician identity ONLY)
         machine_obj = self.machine_manager.get_machine(machine_id)
         prev_status = machine_obj.current_status.value
+        prior_status_dict = self.machine_manager.get_machine_status(machine_id)
+        prior_scenario = str(prior_status_dict.get("scenario", "normal"))
+        prior_wear = float(machine_obj.tool_wear)
+        prior_mech = float(getattr(machine_obj, "mechanical_degradation", 0.0))
+        prior_therm = float(getattr(machine_obj, "thermal_degradation", 0.0))
+
+        any_tool_replaced = any(bool(r.get("tool_replaced")) for r in existing_records)
+        any_mech_repair = any(bool(r.get("mechanical_repair")) for r in existing_records)
+        any_cooling_serviced = any(bool(r.get("cooling_serviced")) for r in existing_records)
+        any_full_overhaul = any(bool(r.get("full_overhaul")) for r in existing_records)
+
+        effective_reset_wear = (
+            bool(reset_tool_wear)
+            if reset_tool_wear is not None
+            else (any_tool_replaced or any_full_overhaul)
+        )
+        effective_mech_repair = any_mech_repair or any_full_overhaul
+        effective_cooling_repair = any_cooling_serviced or any_full_overhaul
+
+        missing_repairs: list[str] = []
+        if prior_wear >= 150.0 and not effective_reset_wear:
+            missing_repairs.append(
+                f"High tool wear ({prior_wear:.1f} min) requires Tool Replacement / Reset"
+            )
+        if prior_mech >= 0.40 and not effective_mech_repair:
+            missing_repairs.append(
+                f"Mechanical degradation ({prior_mech * 100:.0f}%) requires Mechanical Repair or Complete Overhaul"
+            )
+        if prior_therm >= 0.40 and not effective_cooling_repair:
+            missing_repairs.append(
+                f"Thermal/cooling degradation ({prior_therm * 100:.0f}%) requires Cooling System Servicing or Complete Overhaul"
+            )
+        if prior_scenario != "normal" and not resolve_fault_scenario:
+            missing_repairs.append(
+                f"Stress scenario '{prior_scenario}' remains active without resolution"
+            )
+
+        if missing_repairs and not allow_unresolved_override:
+            self.audit_service.record(
+                acting_user_id=actor["user_id"],
+                acting_username=actor["username"],
+                acting_role=actor["role"],
+                machine_id=machine_id,
+                operation="RECOVERY_REJECTED_UNRESOLVED_FAULT",
+                operation_result="DENIED",
+                metadata={"missing_repairs": missing_repairs},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cannot approve normal recovery while unresolved fault conditions remain: "
+                    + "; ".join(missing_repairs)
+                    + ". Log the required repair action(s) in an inspection record or enable tool wear reset before approving recovery."
+                ),
+            )
+
+        unresolved_warnings = list(missing_repairs)
+
         await self.machine_manager.approve_recovery(
             machine_id,
             notes=notes,
-            reset_tool_wear=reset_tool_wear,
+            reset_tool_wear=effective_reset_wear,
             authorized_by=actor["username"],  # NEVER trust client-supplied authorized_by
+            resolve_fault_scenario=resolve_fault_scenario,
+            repair_mechanical=effective_mech_repair,
+            repair_cooling=effective_cooling_repair,
+            resolve_degradation=any_full_overhaul,
+            cool_temperatures=(
+                effective_cooling_repair
+                or any_full_overhaul
+                or (prior_scenario != "normal" and resolve_fault_scenario)
+            ),
         )
 
         # 5) Persist DB safety state, maintenance record/request completion, and audit
@@ -657,7 +743,7 @@ class MaintenanceService:
         if target_req is not None:
             self.maintenance_repo.mark_latest_record_recovered(
                 maintenance_request_id=target_req["request_id"],
-                tool_wear_reset=reset_tool_wear,
+                tool_wear_reset=effective_reset_wear,
                 recovery_notes=notes,
             )
             self.maintenance_repo.update_request(
@@ -666,6 +752,31 @@ class MaintenanceService:
                 notes=notes,
                 completed_at=utc_now_iso(),
             )
+
+        # Close any related open system/AI risk incidents from the same resolved fault cycle
+        system_categories = {
+            "AI_WARNING_RISK",
+            "AI_CRITICAL_RISK",
+            "AI_CRITICAL_SLOWDOWN",
+            "AI_EMERGENCY_SHUTDOWN",
+            "MANUAL_EMERGENCY_STOP",
+            "PLANNED_MAINTENANCE",
+        }
+        for open_req in self.maintenance_repo.list_requests(machine_id=machine_id, limit=50):
+            if open_req["status"] in (MaintenanceStatus.COMPLETED.value, MaintenanceStatus.CANCELLED.value):
+                continue
+            if target_req is not None and open_req["request_id"] == target_req["request_id"]:
+                continue
+            if (
+                open_req.get("request_source") == MaintenanceRequestSource.AI_ALERT.value
+                or open_req.get("issue_category") in system_categories
+            ):
+                self.maintenance_repo.update_request(
+                    open_req["request_id"],
+                    status=MaintenanceStatus.COMPLETED.value,
+                    notes=f"Closed upon recovery approval by {actor['username']}",
+                    completed_at=utc_now_iso(),
+                )
 
         self.notification_service.resolve_machine_critical_notifications(
             machine_id,
@@ -681,16 +792,30 @@ class MaintenanceService:
             operation_result="SUCCESS",
             metadata={
                 "request_id": target_req["request_id"] if target_req else None,
-                "reset_tool_wear": reset_tool_wear,
+                "reset_tool_wear": effective_reset_wear,
+                "resolve_fault_scenario": resolve_fault_scenario,
+                "previous_scenario": prior_scenario,
+                "new_scenario": machine_resp["scenario"],
+                "unresolved_warnings": unresolved_warnings,
                 "previous_state": prev_status,
                 "new_state": machine_resp["current_status"],
             },
         )
 
+        scenario_note = (
+            f" Fault scenario '{prior_scenario}' restored to normal."
+            if resolve_fault_scenario and prior_scenario != "normal"
+            else ""
+        )
+        caution_note = f" Warning: {' '.join(unresolved_warnings)}" if unresolved_warnings else ""
+        notif_severity = (
+            NotificationSeverity.WARNING.value if unresolved_warnings else NotificationSeverity.SUCCESS.value
+        )
+
         notifs = self.notification_service.dispatch_for_incident(
             event_id=str(uuid.uuid4()),
             event_type="recovery_approval",
-            severity=NotificationSeverity.SUCCESS.value,
+            severity=notif_severity,
             machine_id=machine_id,
             maintenance_request_id=target_req["request_id"] if target_req else None,
             title_by_role={
@@ -702,18 +827,24 @@ class MaintenanceService:
                 "WORKER": (
                     f"Maintenance has been completed for {machine_id}. Recovery has been approved by "
                     f"authorized technician {actor['full_name']}. The machine is ready for manual start."
+                    f"{caution_note}"
                 ),
                 "MANAGER": (
                     f"Technician {actor['full_name']} ({actor['username']}) approved recovery for {machine_id}. "
-                    "Machine returned to IDLE (manual start required)."
+                    f"Machine returned to IDLE (manual start required).{scenario_note}{caution_note}"
                 ),
-                "TECHNICIAN": f"Recovery completed for {machine_id}. Lockout cleared and machine returned to IDLE.",
+                "TECHNICIAN": (
+                    f"Recovery completed for {machine_id}. Lockout cleared and machine returned to IDLE."
+                    f"{scenario_note}{caution_note}"
+                ),
             },
             metadata={
                 "machine_id": machine_id,
                 "machine_status": machine_resp["current_status"],
                 "emergency_lockout": False,
-                "reset_tool_wear": reset_tool_wear,
+                "reset_tool_wear": effective_reset_wear,
+                "resolve_fault_scenario": resolve_fault_scenario,
+                "unresolved_warnings": unresolved_warnings,
                 "approved_by": actor["username"],
                 "maintenance_request_id": target_req["request_id"] if target_req else None,
             },
@@ -723,7 +854,7 @@ class MaintenanceService:
             await ev_svc.publish_event(
                 event_type="recovery_approval",
                 machine_id=machine_id,
-                severity=NotificationSeverity.SUCCESS.value,
+                severity=notif_severity,
                 previous_state=prev_status,
                 new_state=machine_resp["current_status"],
                 action_source="TECHNICIAN",

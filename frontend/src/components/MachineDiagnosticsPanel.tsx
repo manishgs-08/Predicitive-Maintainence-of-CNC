@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -15,7 +15,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, Download, Info, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, Download, Info, RefreshCw } from 'lucide-react';
 import * as api from '../api/endpoints';
 import type {
   ControlHistoryResponse,
@@ -27,10 +27,13 @@ import type {
   TelemetryHistoryResponse,
 } from '../types/api';
 import {
+  buildPlainEnglishShapSummary,
   exportRowsToCsv,
   formatNumber,
   formatProbability,
+  formatScenarioLabel,
   formatTimestamp,
+  kelvinToCelsius,
   normalizeReadings,
 } from '../utils/formatters';
 import { MachineStateBadge, RiskLevelBadge } from './Badges';
@@ -38,16 +41,24 @@ import { MachineStateBadge, RiskLevelBadge } from './Badges';
 export function ShapExplanationCard({
   explanation,
   status,
+  riskLevel = 'NORMAL',
+  failureProbability,
+  recommendedAction,
   predictionTick,
   explanationTick,
   errorText,
 }: {
   explanation: ShapExplanation | null;
   status: string;
+  riskLevel?: string;
+  failureProbability?: number | null;
+  recommendedAction?: string | null;
   predictionTick?: number | null;
   explanationTick?: number | null;
   errorText?: string | null;
 }) {
+  const [showTechMargins, setShowTechMargins] = useState(false);
+
   const tickMismatch =
     predictionTick !== undefined &&
     explanationTick !== undefined &&
@@ -66,11 +77,19 @@ export function ShapExplanationCard({
     }));
   }, [explanation]);
 
+  const plainSummary = useMemo(
+    () =>
+      !tickMismatch && status === 'available'
+        ? buildPlainEnglishShapSummary(explanation, failureProbability, riskLevel, recommendedAction)
+        : null,
+    [tickMismatch, status, explanation, failureProbability, riskLevel, recommendedAction],
+  );
+
   return (
     <div className="card">
       <div className="card-header">
         <div>
-          <h3 className="card-title">SHAP Feature Contributions (Log-Odds Space)</h3>
+          <h3 className="card-title">Why the AI Made This Prediction (SHAP Explainability)</h3>
           <p className="card-subtitle">
             Status: <strong>{status}</strong>
             {predictionTick !== undefined && predictionTick !== null && (
@@ -96,27 +115,33 @@ export function ShapExplanationCard({
         <div className="banner banner-warning" style={{ marginBottom: '12px' }}>
           <span>
             <AlertTriangle size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            Explanation tick (#{explanationTick}) does not match current prediction tick (#
-            {predictionTick}). Holding display until aligned explanation arrives.
+            Explanation tick (#{explanationTick}) is behind prediction tick (#{predictionTick}).
+            Waiting for the latest tick&apos;s explanation so older drivers are never shown out of sync.
           </span>
         </div>
       )}
 
       {!tickMismatch && status === 'available' && explanation ? (
         <>
-          <div className="sensor-grid" style={{ marginBottom: '14px' }}>
-            <div className="sensor-tile">
-              <span className="sensor-label">Base Margin (log-odds)</span>
-              <span className="sensor-value mono">{explanation.base_value.toFixed(4)}</span>
+          {plainSummary && (
+            <div className="banner banner-info" style={{ marginBottom: '14px' }}>
+              <span style={{ lineHeight: 1.5 }}>{plainSummary}</span>
             </div>
-            <div className="sensor-tile">
-              <span className="sensor-label">Model Margin (log-odds)</span>
-              <span className="sensor-value mono">{explanation.model_margin.toFixed(4)}</span>
-            </div>
-            <div className="sensor-tile">
-              <span className="sensor-label">SHAP Probability</span>
-              <span className="sensor-value mono">{explanation.shap_probability.toFixed(2)}%</span>
-            </div>
+          )}
+
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              fontSize: '0.78rem',
+              color: 'var(--text-muted)',
+              marginBottom: 8,
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+          >
+            <span>Red bars increase predicted failure risk · Green bars reduce predicted failure risk</span>
+            <span>Model probability: {explanation.shap_probability.toFixed(2)}%</span>
           </div>
 
           <div style={{ width: '100%', height: 240 }}>
@@ -124,9 +149,9 @@ export function ShapExplanationCard({
               <BarChart data={chartData} layout="vertical" margin={{ left: 30, right: 20 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border-subtle)" />
                 <XAxis type="number" tick={{ fontSize: 11 }} />
-                <YAxis type="category" dataKey="feature" width={145} tick={{ fontSize: 11 }} />
+                <YAxis type="category" dataKey="feature" width={150} tick={{ fontSize: 11 }} />
                 <Tooltip
-                  formatter={(value) => [`${Number(value ?? 0).toFixed(4)} log-odds`, 'SHAP Margin']}
+                  formatter={(value) => [`${Number(value ?? 0).toFixed(4)} log-odds`, 'Contribution']}
                 />
                 <ReferenceLine x={0} stroke="var(--text-muted)" />
                 <Bar dataKey="shap_value" radius={[4, 4, 4, 4]}>
@@ -141,11 +166,39 @@ export function ShapExplanationCard({
             </ResponsiveContainer>
           </div>
 
-          <div className="banner banner-info" style={{ marginTop: '12px' }}>
-            <span style={{ fontSize: '0.78rem' }}>
-              <Info size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-              {explanation.output_space} {explanation.disclaimer}
-            </span>
+          <div style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowTechMargins((v) => !v)}
+            >
+              {showTechMargins ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              Technical Model Details (Log-Odds Space)
+            </button>
+            {showTechMargins && (
+              <div style={{ marginTop: 8 }}>
+                <div className="sensor-grid" style={{ marginBottom: '10px' }}>
+                  <div className="sensor-tile">
+                    <span className="sensor-label">Base Margin (log-odds)</span>
+                    <span className="sensor-value mono">{explanation.base_value.toFixed(4)}</span>
+                  </div>
+                  <div className="sensor-tile">
+                    <span className="sensor-label">Model Margin (log-odds)</span>
+                    <span className="sensor-value mono">{explanation.model_margin.toFixed(4)}</span>
+                  </div>
+                  <div className="sensor-tile">
+                    <span className="sensor-label">SHAP Probability</span>
+                    <span className="sensor-value mono">{explanation.shap_probability.toFixed(2)}%</span>
+                  </div>
+                </div>
+                <div className="banner banner-info">
+                  <span style={{ fontSize: '0.78rem' }}>
+                    <Info size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    {explanation.output_space} {explanation.disclaimer}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         </>
       ) : (
@@ -155,7 +208,7 @@ export function ShapExplanationCard({
               ? 'SHAP explanation is computing asynchronously for the latest tick...'
               : status === 'disabled'
                 ? 'SHAP explanations are disabled for this machine.'
-                : 'No aligned SHAP explanation available yet. Start the machine to generate predictions.'}
+                : 'No aligned SHAP explanation available yet. Start the simulation to generate predictions and explanations.'}
           </div>
         )
       )}
@@ -177,9 +230,14 @@ export function MachineDiagnosticsPanel({
   const [controlHist, setControlHist] = useState<ControlHistoryResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
+  const hasLoadedMachineRef = useRef<string | null>(null);
 
-  const loadDiagnostics = useCallback(async () => {
-    setLoading(true);
+  const loadDiagnostics = useCallback(async (forceSpinner = false) => {
+    const seq = ++reqSeqRef.current;
+    if (forceSpinner || hasLoadedMachineRef.current !== machine.machine_id) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const [th, ph, lp, ex, ch] = await Promise.all([
@@ -189,21 +247,30 @@ export function MachineDiagnosticsPanel({
         api.fetchMachineExplanation(machine.machine_id),
         api.fetchControlHistory(machine.machine_id, 50),
       ]);
+      if (seq !== reqSeqRef.current) return;
+      hasLoadedMachineRef.current = machine.machine_id;
       setTelemetryHist(th);
       setPredHist(ph);
       setLatestPred(lp);
       setExplanationRes(ex);
       setControlHist(ch);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load machine diagnostics');
+      if (seq === reqSeqRef.current) {
+        setError(err instanceof Error ? err.message : 'Failed to load machine diagnostics');
+      }
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [machine.machine_id]);
 
   useEffect(() => {
-    void loadDiagnostics();
-  }, [loadDiagnostics, machine.tick_count, machine.latest_explanation_tick]);
+    const timer = window.setTimeout(() => {
+      void loadDiagnostics(false);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [loadDiagnostics, machine.tick_count, machine.latest_explanation_tick, machine.current_status]);
 
   const telemetrySeries = useMemo(() => {
     if (!telemetryHist) return [];
@@ -293,6 +360,8 @@ export function MachineDiagnosticsPanel({
   };
 
   const readings = normalizeReadings(machine.latest_sensor_readings);
+  const airC = kelvinToCelsius(readings.airTempK);
+  const procC = kelvinToCelsius(readings.processTempK);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -303,8 +372,9 @@ export function MachineDiagnosticsPanel({
               {machine.machine_name} ({machine.machine_id})
             </h3>
             <p className="card-subtitle">
-              Type {machine.machine_type} · Scenario: {machine.scenario} · Tick #{machine.tick_count}{' '}
-              · Speed: {Math.round(machine.speed_factor * 100)}%
+              Type {machine.machine_type} · {formatScenarioLabel(machine.scenario)} · Tick #
+              {machine.tick_count} · Speed: {Math.round(machine.speed_factor * 100)}% (Simulated Sensor
+              Data)
             </p>
           </div>
           <div className="row-actions">
@@ -316,7 +386,7 @@ export function MachineDiagnosticsPanel({
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => void loadDiagnostics()}
+              onClick={() => void loadDiagnostics(true)}
               disabled={loading}
             >
               <RefreshCw size={13} />
@@ -364,10 +434,12 @@ export function MachineDiagnosticsPanel({
           <div className="sensor-tile">
             <span className="sensor-label">Air Temp</span>
             <span className="sensor-value mono">{formatNumber(readings.airTempK, 2)} K</span>
+            {airC !== null && <span className="card-subtitle">{airC.toFixed(1)} °C</span>}
           </div>
           <div className="sensor-tile">
             <span className="sensor-label">Process Temp</span>
             <span className="sensor-value mono">{formatNumber(readings.processTempK, 2)} K</span>
+            {procC !== null && <span className="card-subtitle">{procC.toFixed(1)} °C</span>}
           </div>
           <div className="sensor-tile">
             <span className="sensor-label">Rotational Speed</span>
@@ -387,6 +459,56 @@ export function MachineDiagnosticsPanel({
           <strong>AI Recommended Action:</strong> {machine.ai_recommended_action} ·{' '}
           <strong>Executed Control:</strong> {machine.executed_action}
         </div>
+
+        {machine.degradation_state && (
+          <div
+            className="guidance-box"
+            style={{ marginTop: '12px', padding: '10px 12px', gap: 6 }}
+          >
+            <div className="guidance-box-label">
+              Simulated Twin Physical Degradation State (Distinct from AI/SHAP Outputs)
+            </div>
+            <div
+              className="row-actions"
+              style={{ gap: 16, fontSize: '0.82rem', color: 'var(--text-secondary)' }}
+            >
+              <span>
+                <strong>Tendency:</strong>{' '}
+                <code className="mono">{machine.degradation_state.degradation_profile}</code>
+              </span>
+              <span>
+                <strong>Mechanical Wear:</strong>{' '}
+                <span className="mono">
+                  {(machine.degradation_state.mechanical_degradation * 100).toFixed(0)}%
+                </span>
+              </span>
+              <span>
+                <strong>Thermal Drift:</strong>{' '}
+                <span className="mono">
+                  {(machine.degradation_state.thermal_degradation * 100).toFixed(0)}%
+                </span>
+              </span>
+              <span>
+                <strong>Wear Rate:</strong>{' '}
+                <span className="mono">
+                  {machine.degradation_state.wear_acceleration_factor.toFixed(2)}x
+                </span>
+              </span>
+              <span>
+                <strong>Operating Time:</strong>{' '}
+                <span className="mono">
+                  {machine.degradation_state.operating_time_seconds.toFixed(0)}s
+                </span>
+              </span>
+              <span>
+                <strong>Sim Speed:</strong>{' '}
+                <span className="mono">
+                  {machine.degradation_state.degradation_rate_multiplier.toFixed(1)}x
+                </span>
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="grid-2">
@@ -455,6 +577,9 @@ export function MachineDiagnosticsPanel({
       <ShapExplanationCard
         explanation={explanationRes?.explanation ?? null}
         status={explanationRes?.shap_explanation_status ?? machine.shap_explanation_status}
+        riskLevel={machine.risk_level}
+        failureProbability={machine.failure_probability}
+        recommendedAction={machine.ai_recommended_action}
         predictionTick={explanationRes?.prediction_tick ?? machine.latest_prediction_tick}
         explanationTick={explanationRes?.explanation_tick ?? machine.latest_explanation_tick}
         errorText={explanationRes?.explanation_error ?? machine.last_explanation_error}

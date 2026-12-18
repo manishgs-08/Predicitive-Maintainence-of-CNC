@@ -103,7 +103,10 @@ class MachineRegisterRequest(BaseModel):
         le=3600.0,
         description="Simulation step interval in seconds (must be > 0 and <= 3600).",
     )
-    seed: int | None = Field(default=42, description="Optional RNG seed for reproducibility.")
+    seed: int | None = Field(
+        default=None,
+        description="Optional RNG seed; if omitted, a deterministic per-machine seed is derived from machine_id.",
+    )
     max_history: int = Field(
         default=500,
         ge=1,
@@ -128,6 +131,16 @@ class MachineRegisterRequest(BaseModel):
         ge=1,
         le=20,
         description="Consecutive NORMAL ticks required to resume from AI slowdown.",
+    )
+    degradation_profile: Literal["auto", "balanced", "mechanical", "thermal", "tool_wear"] = Field(
+        default="auto",
+        description="Synthetic autonomous degradation tendency ('auto' selects deterministically from RNG seed).",
+    )
+    degradation_rate_multiplier: float = Field(
+        default=1.0,
+        ge=0.2,
+        le=20.0,
+        description="Simulation time-compression factor for synthetic degradation speed (1.0 = default).",
     )
 
     @field_validator("machine_id")
@@ -217,9 +230,26 @@ class RecoverMachineRequest(BaseModel):
         description="Optional maintenance request ID associated with this recovery.",
     )
     notes: str | None = Field(default=None, max_length=500)
-    reset_tool_wear: bool = Field(
+    reset_tool_wear: bool | None = Field(
+        default=None,
+        description=(
+            "Explicitly reset accumulated tool wear to 0.0 during maintenance. "
+            "If omitted, automatically resets when the latest inspection record marks tool_replaced=True."
+        ),
+    )
+    resolve_fault_scenario: bool = Field(
+        default=True,
+        description=(
+            "Reset an abnormal fault simulation scenario (such as combined_stress) back to normal "
+            "operating conditions when maintenance has resolved the fault."
+        ),
+    )
+    allow_unresolved_override: bool = Field(
         default=False,
-        description="Explicitly reset accumulated tool wear to 0.0 during maintenance.",
+        description=(
+            "Advanced simulation testing option allowing recovery approval even when underlying "
+            "degradation/fault conditions have not been repaired."
+        ),
     )
     confirm_recovery: bool = Field(
         default=True,
@@ -228,9 +258,15 @@ class RecoverMachineRequest(BaseModel):
 
 
 class ScenarioUpdateRequest(BaseModel):
-    """Request payload for updating a machine's simulation scenario."""
+    """Request payload for updating a machine's simulation scenario and/or demo degradation speed."""
 
     scenario: SimulationScenario
+    degradation_rate_multiplier: float | None = Field(
+        default=None,
+        ge=0.2,
+        le=20.0,
+        description="Optional simulation degradation acceleration multiplier for demonstrations.",
+    )
 
 
 class ManualPredictRequest(BaseModel):
@@ -332,6 +368,20 @@ class PredictionPayloadModel(BaseModel):
     status: str
 
 
+class DegradationStateModel(BaseModel):
+    """Synthetic per-machine physical degradation state (distinct from AI/SHAP outputs)."""
+
+    mechanical_degradation: float
+    thermal_degradation: float
+    wear_acceleration_factor: float
+    operating_time_seconds: float
+    degradation_profile: str
+    degradation_rate_multiplier: float
+    synthetic_notice: str = (
+        "Synthetic digital twin wear/thermal approximation; not a validated physical CNC failure model."
+    )
+
+
 class MachineResponse(BaseModel):
     """Serialized digital twin status, AI risk, control state, and freshness metadata."""
 
@@ -363,6 +413,7 @@ class MachineResponse(BaseModel):
     last_prediction_error: str | None = None
     last_explanation_error: str | None = None
     control_history_count: int = 0
+    degradation_state: DegradationStateModel | None = None
     prototype_notice: str = PROTOTYPE_SAFETY_NOTICE
 
 
@@ -618,6 +669,9 @@ class MaintenanceRecordCreate(BaseModel):
     diagnosed_issue: str = Field(..., min_length=2, max_length=500)
     maintenance_performed: str = Field(..., min_length=2, max_length=1000)
     tool_replaced: bool = False
+    mechanical_repair: bool = False
+    cooling_serviced: bool = False
+    full_overhaul: bool = False
     awaiting_recovery: bool = True
 
 
